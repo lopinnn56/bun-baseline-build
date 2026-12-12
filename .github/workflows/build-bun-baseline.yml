@@ -25,6 +25,16 @@ jobs:
           docker-images: false
           swap-storage: false
 
+      - name: Add swap (survive WebKit compile memory spikes)
+        run: |
+          set -euxo pipefail
+          sudo fallocate -l 24G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=24576
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h /
+
       - name: Install build dependencies
         run: |
           set -euxo pipefail
@@ -80,7 +90,8 @@ jobs:
         working-directory: bun
         run: |
           set -euxo pipefail
-          bun scripts/build.ts --profile=release-local --lto=off --build-dir=build/release-local
+          free -h; df -h /
+          bun scripts/build.ts --profile=release-local --lto=off --debug-info=none --build-dir=build/release-local -j2
 
       - name: Verify runs on Penryn (no SSE4.2/POPCNT/AVX)
         working-directory: bun
