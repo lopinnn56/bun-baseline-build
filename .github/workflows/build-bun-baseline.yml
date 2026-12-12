@@ -1,0 +1,99 @@
+name: Build Bun for x86-64 baseline (Penryn)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+concurrency:
+  group: bun-baseline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: false
+          swap-storage: false
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl wget lsb-release software-properties-common cmake git golang \
+            libtool ninja-build pkg-config ruby-full xz-utils unzip build-essential \
+            qemu-user libicu-dev python3 perl bison flex gperf libsqlite3-dev
+          # Bun requires exactly LLVM 23.1.1
+          wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 23 all
+          (clang-23 --version || true)
+          # rustup: bun's rust-toolchain.toml installs the pinned nightly automatically
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # bootstrap bun to drive the build
+          curl -fsSL https://bun.sh/install | bash
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+
+      - name: Checkout bun
+        uses: actions/checkout@v4
+        with:
+          repository: oven-sh/bun
+          path: bun
+          fetch-depth: 1
+
+      - name: Patch CPU target -> x86-64 baseline (no SSE4.2)
+        working-directory: bun
+        run: |
+          set -euxo pipefail
+          grep -rl -- '-march=nehalem' . | xargs -r sed -i 's/-march=nehalem/-march=x86-64/g'
+          grep -n -- '-march=x86-64' scripts/build/flags.ts
+
+      - name: Clone WebKit (JSC) at bun's pinned commit
+        working-directory: bun
+        run: |
+          set -euxo pipefail
+          SHA=$(grep -oP 'WEBKIT_VERSION = "\K[0-9a-f]+' scripts/build/deps/webkit.ts)
+          echo "WebKit commit: $SHA"
+          mkdir -p ../WebKit && cd ../WebKit
+          git init -q
+          git remote add origin https://github.com/oven-sh/WebKit.git
+          if ! git fetch --depth 1 origin "$SHA"; then
+            echo "shallow fetch by SHA failed; fetching full history for that commit"
+            git fetch origin "$SHA"
+          fi
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
+          echo "BUN_WEBKIT_PATH=$PWD" >> "$GITHUB_ENV"
+
+      - name: Build bun (release-local = baseline JSC from source, no LTO)
+        working-directory: bun
+        run: |
+          set -euxo pipefail
+          bun scripts/build.ts --profile=release-local --lto=off --build-dir=build/release-local
+
+      - name: Verify runs on Penryn (no SSE4.2/POPCNT/AVX)
+        working-directory: bun
+        run: |
+          set -euxo pipefail
+          BUN=build/release-local/bun
+          file "$BUN"
+          qemu-x86_64 -cpu Penryn -L / "$BUN" --version
+          qemu-x86_64 -cpu Penryn -L / "$BUN" -e 'console.log("baseline bun ok:", 6*7)'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bun-x86-64-baseline
+          path: bun/build/release-local/bun
+          if-no-files-found: error
