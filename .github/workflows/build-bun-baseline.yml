@@ -28,10 +28,12 @@ jobs:
       - name: Add swap (survive WebKit compile memory spikes)
         run: |
           set -euxo pipefail
-          sudo fallocate -l 24G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=24576
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          swapon --show || true
+          sudo fallocate -l 20G /swap2file || sudo dd if=/dev/zero of=/swap2file bs=1M count=20480
+          sudo chmod 600 /swap2file
+          sudo mkswap /swap2file
+          sudo swapon /swap2file
+          swapon --show
           free -h
           df -h /
 
