@@ -1,4 +1,4 @@
-name: Build Bun for x86-64 baseline (Penryn)
+name: Build Bun for x86-64 baseline (Penryn) - Arch container
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
       - name: Free disk space
@@ -25,10 +25,10 @@ jobs:
           docker-images: false
           swap-storage: false
 
-      - name: Add swap (survive WebKit compile memory spikes)
+      - name: Add swap (host-level; shared by the container's processes)
         run: |
           set -euxo pipefail
-          sudo fallocate -l 20G /swap2file || sudo dd if=/dev/zero of=/swap2file bs=1M count=20480
+          sudo fallocate -l 24G /swap2file || sudo dd if=/dev/zero of=/swap2file bs=1M count=24576
           sudo chmod 600 /swap2file
           sudo mkswap /swap2file
           sudo swapon /swap2file
@@ -36,47 +36,8 @@ jobs:
           free -h
           df -h /
 
-      - name: Install build dependencies (LLVM 23 + GCC 14 libstdc++ for C++23)
-        run: |
-          set -euxo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            curl wget lsb-release software-properties-common cmake git golang \
-            libtool ninja-build pkg-config ruby-full xz-utils unzip build-essential \
-            qemu-user libicu-dev python3 perl bison flex gperf libsqlite3-dev binutils \
-            gcc-14 g++-14 libstdc++-14-dev
-          # Bun requires exactly LLVM 23.1.1
-          wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
-          chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 23 all
-          (clang++-23 --version || true)
-          (g++-14 --version | head -1 || true)
-          # rustup: bun's rust-toolchain.toml installs the pinned nightly automatically
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          # bootstrap bun to drive the build
-          curl -fsSL https://bun.sh/install | bash
-          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
-
-      - name: Preflight - toolchain must give C++23 AND zero-AVX static runtime
-        run: |
-          set -euxo pipefail
-          cat > /tmp/pf.cpp <<'EOF'
-          #include <ranges>
-          #include <vector>
-          #include <cstdio>
-          int main(){ std::vector<int> v{1,2,3}; std::printf("%d\n", std::ranges::contains(v,2)?1:0); return 0; }
-          EOF
-          # Use gcc-14's libstdc++ explicitly so C++23 <ranges> is available
-          clang++-23 --gcc-toolchain=/usr --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/14 \
-            -std=c++23 -O2 -march=x86-64 -static-libstdc++ -static-libgcc /tmp/pf.cpp -o /tmp/pf || \
-          clang++-23 -std=c++23 -O2 -march=x86-64 -static-libstdc++ -static-libgcc /tmp/pf.cpp -o /tmp/pf
-          /tmp/pf
-          echo "C++23 compiles OK"
-          n=$(objdump -d /tmp/pf | grep -cE '\bv[a-z0-9]+\s+%[yz]mm' || true)
-          echo "AVX insns in static-libstdc++ test binary: $n"
-          if [ "$n" -ne 0 ]; then echo "::error::static C++ runtime on this image has AVX (x86-64-v3) - cannot run on Penryn"; exit 1; fi
-          echo "Preflight PASSED: baseline static runtime, C++23 available"
+      - name: Checkout this repo (build script)
+        uses: actions/checkout@v4
 
       - name: Checkout bun
         uses: actions/checkout@v4
@@ -101,19 +62,17 @@ jobs:
           mkdir -p ../WebKit && cd ../WebKit
           git init -q
           git remote add origin https://github.com/oven-sh/WebKit.git
-          if ! git fetch --depth 1 origin "$SHA"; then
-            git fetch origin "$SHA"
-          fi
+          if ! git fetch --depth 1 origin "$SHA"; then git fetch origin "$SHA"; fi
           git checkout -q FETCH_HEAD
           git log --oneline -1
-          echo "BUN_WEBKIT_PATH=$PWD" >> "$GITHUB_ENV"
 
-      - name: Build bun (release-local = baseline JSC from source, no LTO)
-        working-directory: bun
+      - name: Build inside Arch Linux container (baseline x86-64 libstdc++)
         run: |
           set -euxo pipefail
-          free -h; df -h /
-          bun scripts/build.ts --profile=release-local --lto=off --debug-info=none --build-dir=build/release-local -j2
+          docker pull archlinux:latest
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            archlinux:latest /bin/bash /work/ci/build-arch.sh
 
       - name: Static scan for post-baseline opcodes (informational)
         working-directory: bun
@@ -131,10 +90,10 @@ jobs:
           path: bun/build/release-local/bun
           if-no-files-found: warn
 
-      - name: Verify runs on Penryn (informational)
-        working-directory: bun
+      - name: Install qemu-user and verify runs on Penryn (informational)
         continue-on-error: true
         run: |
-          BUN=build/release-local/bun
+          sudo apt-get update && sudo apt-get install -y qemu-user
+          BUN="${{ github.workspace }}/bun/build/release-local/bun"
           file "$BUN"
           qemu-x86_64 -cpu Penryn -L / "$BUN" --version || echo "qemu Penryn --version failed"
