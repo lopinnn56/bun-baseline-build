@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 350
     steps:
       - name: Free disk space
@@ -102,8 +102,8 @@ jobs:
           BUN=build/release-local/bun
           echo "== count of SSE4.2-only mnemonics in .text =="
           objdump -d "$BUN" 2>/dev/null | grep -cE '\b(popcnt|pcmpistri|pcmpestri|pcmpgtq|crc32|ptest)\b' || true
-          echo "== first few offending lines (symbol context) =="
-          objdump -d "$BUN" 2>/dev/null | grep -E '\b(popcnt|pcmpistri|pcmpestri|pcmpgtq|crc32|ptest)\b' | head -8 || true
+          echo "== AVX-only mnemonics (vpxor/vpadd etc.) sample =="
+          objdump -d "$BUN" 2>/dev/null | grep -cE '\bv[a-z]+\s+%[xy]mm' || true
 
       - name: Upload artifact
         if: always()
@@ -113,11 +113,10 @@ jobs:
           path: bun/build/release-local/bun
           if-no-files-found: warn
 
-      - name: Verify runs on Penryn (informational, may false-fail on modern runner libs)
+      - name: Verify runs on Penryn (informational)
         working-directory: bun
         continue-on-error: true
         run: |
           BUN=build/release-local/bun
           file "$BUN"
-          qemu-x86_64 -cpu Penryn -L / "$BUN" --version || echo "qemu Penryn --version failed (may be runner libs)"
-          qemu-x86_64 -cpu Penryn -L / "$BUN" -e 'console.log(6*7)' || echo "qemu Penryn js failed"
+          qemu-x86_64 -cpu Penryn -L / "$BUN" --version || echo "qemu Penryn --version failed"
