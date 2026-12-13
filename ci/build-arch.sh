@@ -11,8 +11,8 @@ uname -m
 echo "=== pacman full sync + deps (Arch is rolling: partial upgrade breaks) ==="
 pacman -Syu --noconfirm
 pacman -S --noconfirm --needed \
-  base-devel cmake git go libiconv libtool make pkgconf python rustup sed unzip ruby \
-  llvm clang lld ccache nodejs npm binutils icu sqlite bison flex gperf perl \
+  base-devel cmake git go libiconv libtool make pkgconf python rustup sed unzip ruby ruby-erb ruby-rake \
+  llvm clang lld ccache nodejs npm binutils icu sqlite bison flex gperf perl ninja \
   which diffutils curl wget xz
 
 echo "=== toolchain versions ==="
