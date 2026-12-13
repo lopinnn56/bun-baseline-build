@@ -47,7 +47,12 @@ fi
 echo "PREFLIGHT PASSED: baseline static runtime + C++23 available"
 
 echo "=== BUILD bun (release-local = baseline JSC from source, no LTO) ==="
+# The container runs as root over runner-owned files; without this git refuses to
+# read /work/bun ("dubious ownership"), getGitRevision() falls back to "unknown"
+# (7 chars) and Rust panics on SHA.split_at(9).
+git config --global --add safe.directory '*'
 cd /work/bun
+git rev-parse HEAD
 export BUN_WEBKIT_PATH=/work/WebKit
 free -h || true
 df -h / || true
