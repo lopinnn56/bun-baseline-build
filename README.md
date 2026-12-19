@@ -1,14 +1,14 @@
 # bun-baseline-build
 
-在 GitHub Actions 上从源码编译 **x86-64 baseline（x86-64-v1）** 的 [Bun](https://bun.sh)，使它在缺少 SSE4.2 / POPCNT / AVX 的早期 64 位 CPU（如 **Intel Celeron E3200 / Penryn**，2008）上 **原生运行**，不再需要 `qemu-x86_64` 模拟。
+在 GitHub Actions 上从源码编译 **x86-64 baseline / Core 2（Penryn 级）** 的 [Bun](https://bun.sh)，使它在缺少 SSE4.1 / SSE4.2 / POPCNT / AVX 的早期 64 位 CPU（如 **Intel Celeron E3200 / Wolfdale**，2008）上 **原生运行**，不再需要 `qemu-x86_64` 模拟。
 
-> 目标：把原本只能跑在 Nehalem（2008 年末）及更新 CPU 上的 Bun，降到能在 Penryn 这一代 Core 2 上直接执行。
+> 目标：把原本只能跑在 Nehalem（2008 年末）及更新 CPU 上的 Bun，降到能在 Penryn/Core 2 这一代直接执行。
 
 ---
 
-## 背景
+## 背景与一处重要更正
 
-Bun 官方所有 x64 构建（包括标称的 “baseline”）都以 **Nehalem** 为指令集下限，编译标志为 `-march=nehalem`。Nehalem 要求 **SSE4.2 / POPCNT**，而更早的 **Penryn** 只有 SSE4.1，没有 SSE4.2、也没有 AVX。于是官方二进制在 Penryn 上一启动就 `SIGILL`（非法指令）。
+Bun 官方所有 x64 构建（包括标称的 “baseline”）都以 **Nehalem** 为指令集下限，编译标志为 `-march=nehalem`。Nehalem 要求 **SSE4.2 / POPCNT**；更早的 Core 2 没有 SSE4.2，也没有 AVX。于是官方二进制在 Core 2 上一启动就 `SIGILL`（非法指令）。
 
 x86-64 微架构等级大致为：
 
@@ -19,76 +19,152 @@ x86-64 微架构等级大致为：
 | **v3** | Haswell 起 | AVX2 |
 | **v4** | Skylake-SP 起 | AVX-512 |
 
-本项目产出的是 **v1** 级别、无 SSE4.2、无 AVX 的 Bun。
+**更正（本文档早期版本写错了）**：曾写成「Penryn 有 SSE4.1、只缺 SSE4.2」。实际是——Penryn **核心**支持 SSE4.1，但 Intel 在 **Celeron / Pentium 品牌**的 Wolfdale 型号上把 SSE4.1 关掉了。本机实测：
+
+```
+$ grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(sse.*|ssse3|avx.*|popcnt)$'
+sse
+sse2
+ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcnt、没有 avx
+```
+
+所以正确的目标不是「v1（纯 SSE2）」，而是 **SSSE3**，即 `-march=core2`：
+
+- `core2` 给到 SSSE3（`pshufb` / `palignr` / `pmaddubsw` / `pabs*` / `phadd*`），比 SSE2 多一批字节洗牌与点积指令；
+- 整个 Core 2 家族（Merom/Conroe/Wolfdale/Penryn）都支持 SSSE3，覆盖面不变；
+- 仍然不含 SSE4.1/SSE4.2/AVX，所以 Celeron E3200 能跑。
+
+旧版用 `-march=x86-64`（只有 SSE2），等于把 SSSE3 白扔了。现在默认 `core2`，想要最大兼容可用 `x86-64`。
 
 ---
 
 ## 原理 / 构建管线
 
 1. **降级编译标志**
-   构建前把 `scripts/build/flags.ts` 里的 `-march=nehalem` 全量替换为 `-march=x86-64`。
+   构建前把 `scripts/build/flags.ts` 里的 `-march=nehalem` 全量替换为 `-march=$MARCH`（默认 `core2`）。
    经 Bun 内部的 `computeCpuTargetFlags()`，该标志同时作用于：
    - clang（C / C++ 编译）
-   - rustc（自动映射为 `-Ctarget-cpu=x86-64`）
+   - rustc（自动映射为 `-Ctarget-cpu=<arch>`）
+
+   额外补两件事：
+   - 清掉仓库里残留的 `-msse4.2` / `-mpopcnt`
+   - 顺手把克隆下来的 WebKit 树里的 `-march=nehalem` 也替换掉。WebKit 的 `.github/scripts/lanes.mjs` 硬编码了 9 处 `NEHALEM`（预编译 lane 用）；虽然本地源码构建走的是 bun 自己的 CMake 路径，但留着是个隐患。
 
 2. **WebKit / JSC 从源码编译**
-   Bun 的 JS 引擎 JSC 来自 WebKit。官方预编译的 WebKit 同样是 nehalem 构建，无法使用。
-   因此必须走 **local 源码模式**：
+   官方预编译的 WebKit 同样是 nehalem 构建，无法使用，必须走 **local 源码模式**：
    - `--profile=release-local`
-   - 环境变量 `BUN_WEBKIT_PATH` 指向按 Bun 锁定 SHA（`scripts/build/deps/webkit.ts` 中的 `WEBKIT_VERSION`）克隆的 `oven-sh/WebKit`
-   - 让 JSC / WTF / bmalloc 也按 `-march=x86-64` 一起编译
+   - `BUN_WEBKIT_PATH` 指向按 Bun 锁定 SHA（`scripts/build/deps/webkit.ts` 的 `WEBKIT_VERSION`）克隆的 `oven-sh/WebKit`
+   - 让 JSC / WTF / bmalloc 也按 `-march=$MARCH` 一起编译
 
 3. **为什么用 Arch Linux 容器（而非 Ubuntu）**
-   这是本项目的关键经验：
-   - Bun 静态链接 C++ 运行时（libstdc++）。**Ubuntu 26.04 的静态 libstdc++ 是 x86-64-v3**（约 3.4 万条 AVX），链接进去后在 Penryn 上一启动就 SIGILL。
-   - **Ubuntu 24.04 的 gcc-14 libstdc++ 缺少 C++23 的 `std::ranges::contains`**（该特性需 GCC 15+），WebKit 编译直接报错。
-   - **Arch 全仓库默认按 x86-64-v1 编译**，其静态 libstdc++ 零 AVX；同时 GCC 16 完整支持 C++23。两者兼得，故选用 `archlinux:latest` 容器。
+   - Bun 静态链接 libstdc++。**Ubuntu 26.04 的静态 libstdc++ 是 x86-64-v3**（约 3.4 万条 AVX），链进去启动即 SIGILL。
+   - **Ubuntu 24.04 的 gcc-14 libstdc++ 缺 C++23 的 `std::ranges::contains`**（需 GCC 15+），WebKit 编译直接报错。
+   - **Arch 全仓库默认按 x86-64-v1 编译**，静态 libstdc++ 零 AVX；同时 GCC 16 完整支持 C++23。两者兼得。
 
 4. **预检（Preflight）**
-   在正式编译前先做一次小体检，快速失败以免浪费数小时：
-   - 用 `std::ranges::contains` 验证 C++23 可用（注意：该符号在 `<algorithm>`，不在 `<ranges>`）
-   - 编译一个 `-static-libstdc++` 小程序，用 `objdump` 断言 **AVX 指令数 = 0**
+   正式编译前先做小体检，快速失败以免浪费数小时：
+   - 用 `std::ranges::contains` 验证 C++23 可用（注意：符号在 `<algorithm>`，不在 `<ranges>`）
+   - 编译 `-static-libstdc++` 小程序，用 `objdump` 断言 **AVX 指令数 = 0**
+   - 断言 `flags.ts` 里确实出现了本次的 `-march=$MARCH`（防止 patch 步骤静默失效）
 
-5. **产物校验**
-   - 静态扫描 SSE4.2 / AVX 助记符数量（信息性）
-   - 最终以 **真机原生运行** 为准（见下）
+5. **运行时门禁（硬性，失败即断构建）**
+   静态扫描只能看个大概：二进制里必然出现大量 AVX / SSE4.2 助记符，它们来自 [Highway](https://github.com/google/highway) 等库的**运行时 CPUID 分发**路径，在 Core 2 上根本不会被选中。
+
+   所以真正的判据是**跑起来**：在同一个 Arch 容器内用 qemu 模拟目标 CPU 执行 `--version` 和一段 JS 冒烟测试（UTF-8 / 正则 / JSON / hash / SHA-256 / base64）。**跑通才算通过。**
+
+   > ⚠ CPU 模型必须是 `core2duo`（等价 `Conroe-v1`），**不要用 `Penryn`**：qemu 的 `Penryn` 模型包含 SSE4.1，比真实的 Celeron E3200 宽松，会放过「偷偷用了 SSE4.1」的构建。实测 `core2duo` 对 `pcmpeqq`(SSE4.1) 和 `popcnt`(SSE4.2) 都会 SIGILL，`Penryn` 则放行 `pcmpeqq`。
+
+   > ⚠ 也不要在**宿主机**上跑 `qemu-x86_64 -L /`：那会套用宿主的 glibc，与在 Arch 容器内链接的 ABI 不匹配，产生假阴性。
+
+6. **产物**
+   `strip --strip-all` → `dist/bun`，并生成 `dist/SHA256SUMS`。
 
 ---
 
-## 运行方式
+## 性能与构建时间优化
 
-- 推送到 `main` 分支，或在 Actions 页面手动 **Run workflow**（`workflow_dispatch`）触发。
-- 全程约 **2–4 小时**，WebKit 源码编译是耗时大头。已关闭 LTO（`--lto=off`）并设 `--debug-info=none` 以降低耗时与内存峰值。
-- 构建在 `archlinux:latest` 容器内进行；宿主用 `jlumbroso/free-disk-space` 回收磁盘，并额外挂 24G swap 抵御 WebKit 链接阶段的内存尖峰。
+相比最初版本，这一版做了这些改动（按收益排序）：
+
+| # | 改动 | 为什么 | 预期效果 |
+|---|------|--------|----------|
+| 1 | `-march=x86-64` → **`-march=core2`** | 目标 CPU 有 SSSE3 | 字节洗牌/UTF-8/正则等热点走 `pshufb` 等指令，**构建时间不变** |
+| 2 | **ccache 真正接上**（masquerade + 持久化） | 原脚本装了 ccache 却从没被调用，容器 `--rm` 后缓存也没了 | 重复构建命中率高时，WebKit 编译可从数小时降到十几分钟量级（取决于改动量） |
+| 3 | **WebKit 检出缓存**（按 pinned SHA） | 每次跑都 `git fetch` 一个超大仓库 | 省数分钟 |
+| 4 | `-j2` → **`-j$(nproc)`** | 原脚本只用了一半核心 | 4 核 runner 上墙钟时间明显下降（配合 24G swap 抗内存尖峰） |
+| 5 | **pacman 包缓存挂载** | 每次都重下数百 MB 包 | 省 2–3 分钟 |
+| 6 | **qemu 运行时硬门禁** | 原为 `continue-on-error: true` 的信息性检查 | 坏构建在 CI 内就红，不必下载回真机才发现 |
+| 7 | WebKit `lanes.mjs` 的 nehalem 一并中和 | 避免残留隐患 | 正确性兜底 |
+| 8 | `strip` + `SHA256SUMS` + `dist/` | 部署要校验 | 产物干净、可验签 |
+| 9 | 固定 `ubuntu-24.04` | `ubuntu-latest` 会漂移 | 可复现 |
+| 10 | 参数化 `march/lto/jobs/use_cache` | 一个工作流覆盖多场景 | 不用改文件 |
+
+关于**体积**：当前产物约 141 MB 且 `not stripped`，但 `.symtab`+`.strtab` 合计仅 ~56 KB，`strip` 省不了多少。体积主要来自 **关闭了 LTO**（跨 TU 死代码消除没了）。想要更小更快，把 `lto` 设为 `on`——代价是链接阶段耗时和内存大幅上升，4 核/16 GB runner 上很可能撞 350 分钟上限，建议配 larger runner。
+
+---
+
+## 用法
+
+### 触发
+
+- 推送到 `main`，或在 Actions 页面 **Run workflow**。
+- 手动触发时可调参数：
+
+| 参数 | 默认 | 说明 |
+|------|------|------|
+| `march` | `core2` | `core2` = SSSE3（推荐）；`x86-64` = 只有 SSE2（最大兼容） |
+| `lto` | `off` | `on` = 更小更快，但构建慢很多、更吃内存 |
+| `jobs` | 空 = `nproc` | 并行编译数；内存吃紧时调到 2 |
+| `use_cache` | `true` | 复用 ccache / WebKit / bootstrap-bun 缓存 |
+
+全程约 **2–4 小时**（首次、`lto=off`）；WebKit 源码编译是耗时大头。命中缓存的重复构建快得多。
 
 ### 输入 / 依赖（容器内）
 
-通过 `pacman` 安装：`base-devel cmake git go libiconv libtool make pkgconf python rustup sed unzip ruby ruby-erb ruby-rake llvm clang lld ccache nodejs npm binutils icu sqlite bison flex gperf perl ninja which diffutils curl wget xz`。
+`pacman` 安装：`base-devel cmake git go libiconv libtool make pkgconf python rustup sed unzip ruby ruby-erb ruby-rake llvm clang lld ccache nodejs npm binutils icu sqlite bison flex gperf perl ninja which diffutils curl wget xz zstd`，以及 `qemu-user-static`（拿不到则退 `qemu-user`）。
 
 关键版本约束：
 
-- **LLVM 23.1.1**（Bun 构建系统强制 `>=23.1.0 <23.1.99`；Arch 现为 23.1.7，落在区间内）
-- **Rust**：由 `rust-toolchain.toml` 指定的 nightly，`rustup` 会自动安装
-- **Ruby**：WebKit 代码生成需要 `erb`；Arch 把 `erb`/`rake` 拆成独立包 `ruby-erb`、`ruby-rake`，必须显式安装
+- **LLVM 23.1.x**（Bun 构建系统强制 `>=23.1.0 <23.1.99`）
+- **Rust**：由 `rust-toolchain.toml` 指定的 nightly，`rustup` 自动安装
+- **Ruby**：WebKit 代码生成需要 `erb`；Arch 把 `erb`/`rake` 拆成 `ruby-erb`、`ruby-rake`，必须显式装
 
 ---
 
 ## 产物
 
-- GitHub Actions 上传 artifact：**`bun-x86-64-baseline`**
-- 二进制路径：`bun/build/release-local/bun`（约 141 MB，`ELF 64-bit LSB executable, x86-64`）
+- Artifact 名：**`bun-<march>-baseline`**（默认 `bun-core2-baseline`）
+- 内含：`bun`（已 strip）+ `SHA256SUMS`
+- 构建目录里的未 strip 版本：`bun/build/release-local/bun`
 - 实测版本：**Bun 1.5.0**
 
 ---
 
 ## 验证与使用
 
-**重要：以真机原生运行作为最终判据。**
+### 本地验收（推荐先跑这个，比等 CI 快）
 
-静态扫描会看到二进制里有数万条 AVX / 部分 SSE4.2 指令，但这些主要来自 [Highway](https://github.com/google/highway) SIMD 库的**运行时 CPUID 分发**分支——在 Penryn 上根本不会被选中执行，属于安全死代码。因此：
+```bash
+./ci/verify-baseline.sh /path/to/bun
+```
 
-- ✅ **正确的验证**：把二进制拿到目标 Penryn 机器上直接 `./bun --version` 并跑一段 JS（字符串/UTF-8/JSON/加密等）确认。
-- ⚠️ **不要**用 `qemu-x86_64 -cpu Penryn -L /` 做判据：`-L /` 会套用宿主（如 Ubuntu runner）的 glibc，与在 Arch 容器内链接的二进制 ABI 不匹配，会**假阴性**失败。
+它会：
+1. 打印 `file` / 体积 / sha256；
+2. 静态统计 SSE4.2、AVX 助记符（仅供参考）；
+3. 用 `qemu -cpu core2duo` 实跑 `--version` 和一段 JS 冒烟（UTF-8 / 正则 / JSON / hash / SHA-256 / base64）；
+4. **自检门禁本身**：编一个 `popcnt` 探针，确认它在这个 CPU 模型下会挂——防止门禁形同虚设。
+
+退出码 0 = 通过。
+
+> `QEMU` / `QEMU_CPU` 环境变量可覆盖；没装 qemu 时脚本会退化为静态检查并提示。
+
+### 真机判据
+
+最终仍以**目标机器原生运行**为准：
+
+```bash
+./bun --version
+./bun -e 'console.log(JSON.stringify({s:"中文🙂"}), new Bun.CryptoHasher("sha256").update("x").digest("hex"))'
+```
 
 本机实测对比（同一份 500 万次循环工作量）：
 
@@ -100,10 +176,16 @@ x86-64 微架构等级大致为：
 
 ### 部署（以 magpie 为例）
 
-1. 下载 artifact 并放到稳定路径，例如 `~/.local/share/magpie-native/bun`。
-2. 新建轻量包装 `~/.local/bin/magpie-bun`（设置 `BUN_INSTALL_CACHE_DIR` 后 `exec` 原生 bun）。
-3. 将 `MAGPIE_BUN` 指向该包装：`~/.config/environment.d/90-magpie-bun.conf` 内写 `MAGPIE_BUN=/home/<user>/.local/bin/magpie-bun`（下次登录生效）。
-4. 旧 qemu 包装保留作回退。
+1. 下载 artifact，把 `bun` 放到稳定路径，例如 `~/.local/share/magpie-native/bun`（`chmod +x`）。
+2. 校验收到的文件：`sha256sum bun` 与 `SHA256SUMS` 比对。
+3. 新建轻量包装 `~/.local/bin/magpie-bun`（设置 `BUN_INSTALL_CACHE_DIR` 后 `exec` 原生 bun）。
+4. 把 `MAGPIE_BUN` 指向该包装：
+   - 图形自启动项：`~/.config/autostart/magpie.desktop` 的 `Exec=env MAGPIE_BUN=... magpie tray`
+   - shell：`~/.bashrc` 里 `export MAGPIE_BUN=...`
+   - 改完自启动项要 `systemctl --user daemon-reload && systemctl --user restart app-magpie@autostart.service`
+5. 旧 qemu 包装保留作回退。
+
+> 换 bun 后，正在运行的服务**必须重启**才会用上新二进制；插件宿主是它的子进程，重启父进程才会一起换。
 
 ---
 
@@ -113,16 +195,25 @@ x86-64 微架构等级大致为：
   C++23 特性需 GCC 15+ 的 libstdc++；且 `std::ranges::contains` 定义在 `<algorithm>`。Ubuntu 24.04 的 gcc-14 不满足。
 
 - **`error[E0080]: evaluation panicked: failed to slice string ... env::GIT_SHA_SHORT`**
-  容器以 root 运行、而工作区文件属 runner 用户，git 报 “dubious ownership” 拒绝读取，`getGitRevision()` 回退成 `"unknown"`（7 字符），Rust 侧 `SHA.split_at(9)` 越界 panic。修复：`git config --global --add safe.directory '*'`。
+  容器以 root 运行、工作区文件属 runner 用户，git 报 “dubious ownership” 拒读，`getGitRevision()` 回退成 `"unknown"`（7 字符），Rust 侧 `SHA.split_at(9)` 越界 panic。修复：`git config --global --add safe.directory '*'`。
 
 - **`cannot load such file -- erb (LoadError)`**
-  Arch 将 `erb` 从 ruby 核心拆出。修复：安装 `ruby-erb`（及 `ruby-rake`）。
+  Arch 把 `erb` 从 ruby 核心拆出。修复：装 `ruby-erb`（及 `ruby-rake`）。
 
-- **qemu `-cpu Penryn` 冒烟测试失败**
-  多为 glibc/ABI 不匹配导致的假阴性，不代表二进制有问题；以真机原生运行为准。
+- **qemu 冒烟失败，但真机能跑**
+  通常是 ABI 问题：在宿主机上用 `-L /` 会套宿主 glibc。修复：在同一 Arch 容器内跑 qemu（本仓库已如此）。
+
+- **qemu 报告非法指令**
+  说明补丁没生效或目标选错。检查 `flags.ts` 里的 `-march=`，并用 `./ci/verify-baseline.sh` 复现；注意 `Penryn` 模型比 Celeron 宽松，别用它当门禁。
+
+- **ccache 命中率很低**
+  确认 `clang` 解析到的是 `/usr/local/lib/ccache-shims/clang`（`command -v clang`），且 `CCACHE_DIR` 在挂载卷上（本仓库用 `/work/.ccache`）。构建目录路径变化由 `CCACHE_BASEDIR` + `CCACHE_NOHASHDIR` 抹平；WebKit 大量 `__DATE__/__TIME__` 靠 `CCACHE_SLOPPINESS` 放过。
 
 - **内存不足 / 超时**
-  WebKit 编译吃内存。workflow 已加 24G swap + `-j2` + 关闭 LTO；若仍失败，改用 larger runner 或 self-hosted。
+  调低 `jobs`，或保持 `lto=off`，或改用 larger runner / self-hosted。
+
+- **改了脚本但行为没变**
+  ccache / WebKit 缓存键包含脚本哈希与 `march`/`lto`；改动后键会变，属正常。若想强制全量，把 `use_cache` 设为 `false`。
 
 ---
 
@@ -130,8 +221,10 @@ x86-64 微架构等级大致为：
 
 ```
 .
-├── .github/workflows/build-bun-baseline.yml   # CI：宿主准备 + 容器内构建 + 上传 artifact
-├── ci/build-arch.sh                            # 容器内脚本：装依赖 + 预检 + 编译 Bun
+├── .github/workflows/build-bun-baseline.yml   # CI：宿主准备 + 缓存 + 容器内构建 + 门禁 + 产物
+├── ci/build-arch.sh                            # 容器内：装依赖 + ccache + 预检 + 编译 + 门禁 + 打包
+├── ci/verify-baseline.sh                       # 可本地跑的验收（qemu -cpu core2duo 实跑）
+├── .gitignore
 └── README.md
 ```
 

@@ -1,0 +1,10 @@
+# build outputs and caches created by the workflow / local runs
+bun/
+WebKit/
+.ccache/
+.pacman-cache/
+dist/
+*.o
+
+# core dumps from the gate self-test
+*.core
