@@ -98,7 +98,8 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 | 7 | WebKit `lanes.mjs` 的 nehalem 一并中和 | 避免残留隐患 | 正确性兜底 |
 | 8 | `strip` + `SHA256SUMS` + `dist/` | 部署要校验 | 产物干净、可验签 |
 | 9 | 固定 `ubuntu-24.04` | `ubuntu-latest` 会漂移 | 可复现 |
-| 10 | 参数化 `march/lto/jobs/use_cache` | 一个工作流覆盖多场景 | 不用改文件 |
+| 10 | 参数化 `march/lto/pgo/jobs/use_cache` | 一个工作流覆盖多场景 | 不用改文件 |
+| 11 | **PGO**（`--pgo-generate` / `--pgo-use`） | LLVM 按真实负载优化热点 | 典型 JS 引擎收益 5–20%，代价是两轮构建 |
 
 关于**体积**：当前产物约 141 MB 且 `not stripped`，但 `.symtab`+`.strtab` 合计仅 ~56 KB，`strip` 省不了多少。体积主要来自 **关闭了 LTO**（跨 TU 死代码消除没了）。想要更小更快，把 `lto` 设为 `on`——代价是链接阶段耗时和内存大幅上升，4 核/16 GB runner 上很可能撞 350 分钟上限，建议配 larger runner。
 
@@ -115,9 +116,29 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 |------|------|------|
 | `march` | `x86-64` | `x86-64` = 只有 SSE2，实测**比 `core2` 快**；`core2` = 额外启用 SSSE3（实测更慢） |
 | `bun_ref` | 空 = 上游 main | **钉住 bun 的 commit / tag / 分支，短 SHA 也行（会自动展开）。这是目前最大的性能杠杆**，见下节实测 |
+| `pgo` | `off` | `on` = **两轮构建**（插桩 → 跑训练 → 按 profile 重建）。运行时有提升，代价是构建时间翻倍 |
 | `lto` | `off` | `on` = 更小更快，但构建慢很多、更吃内存 |
 | `jobs` | 空 = `nproc` | 并行编译数；内存吃紧时调到 2 |
 | `use_cache` | `true` | 复用 ccache / WebKit / bootstrap-bun 缓存 |
+
+### PGO：按真实负载优化
+
+`pgo=on` 时流水线做三轮：
+
+1. **插桩构建**：`--pgo-generate=/work/pgo`，clang 侧是 `-fprofile-generate`，rustc 侧是 `-Cprofile-generate`，
+   所以 bun、JSC 和 Rust 那一半都会被插桩。
+2. **训练**：用插桩二进制跑 `ci/pgo-train.mjs`。这个脚本刻意覆盖网关的真实负载——
+   JSON 编解码、UTF-8 与正则、SHA-256/base64、JIT 密集的数值循环、文件 IO、一次本地 HTTP 往返。
+   跑完会留下 `.profraw`，用 `llvm-profdata merge` 合成 `merged.profdata`。
+3. **重建**：`--pgo-use=/work/pgo/merged.profdata`，编译器据此调整分支布局、内联与热路径。
+
+**代价与注意：**
+
+- 构建时间大约翻倍（两轮完整编译），插桩版二进制本身也慢几倍——训练脚本因此做得很短。
+- 训练负载决定了优化方向：**练什么就优化什么**。要服务于网关，就保持脚本贴近网关的真实请求；
+  如果你的用法完全不同，改 `ci/pgo-train.mjs` 再跑。
+- 产物名会变成 `bun-<march>-pgo-baseline`，方便和普通构建区分。
+- PGO 不改变指令集要求，仍然受 `march` 约束，`qemu -cpu core2duo` 门禁照跑。
 
 ### 实测：钉住上游比调 `-march` 重要得多
 

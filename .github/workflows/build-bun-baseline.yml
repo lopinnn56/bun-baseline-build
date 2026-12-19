@@ -12,6 +12,11 @@ on:
         description: "Pin bun to a commit/tag/branch (empty = upstream main). Pinning matters: main regressed ~40% between Dec 13 and Dec 19 on the gateway workload."
         type: string
         default: ""
+      pgo:
+        description: "PGO: two builds (instrumented + profile-use) with a training run in between. Costs ~2x build time."
+        type: choice
+        options: ["off", "on"]
+        default: "off"
       lto:
         description: "LTO (on = smaller + faster binary, but much slower link and more RAM)"
         type: choice
@@ -35,6 +40,7 @@ concurrency:
 env:
   MARCH: ${{ inputs.march || 'x86-64' }}
   LTO: ${{ inputs.lto || 'off' }}
+  PGO: ${{ inputs.pgo || 'off' }}
   JOBS: ${{ inputs.jobs }}
   USE_CACHE: ${{ github.event_name == 'push' && 'true' || inputs.use_cache }}
   BUN_REF: ${{ inputs.bun_ref }}
@@ -151,8 +157,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ env.MARCH }}-${{ env.LTO }}-${{ hashFiles('ci/build-arch.sh', '.github/workflows/build-bun-baseline.yml') }}
+          key: ccache-${{ env.MARCH }}-${{ env.LTO }}-${{ env.PGO }}-${{ hashFiles('ci/build-arch.sh', 'ci/pgo-train.mjs', '.github/workflows/build-bun-baseline.yml') }}
           restore-keys: |
+            ccache-${{ env.MARCH }}-${{ env.LTO }}-${{ env.PGO }}-
             ccache-${{ env.MARCH }}-${{ env.LTO }}-
             ccache-${{ env.MARCH }}-
 
@@ -248,6 +255,7 @@ jobs:
             --init \
             -e MARCH \
             -e LTO \
+            -e PGO \
             -e JOBS \
             -e CCACHE_DIR=/work/.ccache \
             -e CCACHE_MAXSIZE \
@@ -278,6 +286,7 @@ jobs:
             echo "|---|---|"
             echo "| march | \`$MARCH\` |"
             echo "| lto | \`$LTO\` |"
+            echo "| pgo | \`$PGO\` |"
             echo "| jobs | \`${JOBS:-nproc}\` |"
             echo "| bun | \`${{ steps.bunrev.outputs.rev }}\` |"
             echo "| webkit | \`${{ steps.webkit.outputs.sha }}\` |"
@@ -293,7 +302,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bun-${{ env.MARCH }}-baseline
+          name: bun-${{ env.MARCH }}${{ env.PGO == 'on' && '-pgo' || '' }}-baseline
           path: bun/dist/
           if-no-files-found: warn
           retention-days: 30

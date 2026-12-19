@@ -17,6 +17,7 @@ set -euxo pipefail
 
 MARCH="${MARCH:-core2}"
 LTO="${LTO:-off}"
+PGO="${PGO:-off}"
 JOBS="${JOBS:-$(nproc)}"
 CCACHE="${CCACHE:-on}"
 CCACHE_DIR="${CCACHE_DIR:-/work/.ccache}"
@@ -35,11 +36,15 @@ case "$LTO" in
   off|on) ;;
   *) echo "ERROR: LTO must be off or on (got '$LTO')"; exit 2 ;;
 esac
+case "$PGO" in
+  off|on) ;;
+  *) echo "ERROR: PGO must be off or on (got '$PGO')"; exit 2 ;;
+esac
 
 echo "=== environment ==="
 cat /etc/os-release
 uname -m
-echo "MARCH=$MARCH LTO=$LTO JOBS=$JOBS CCACHE=$CCACHE QEMU_CPU=$QEMU_CPU"
+echo "MARCH=$MARCH LTO=$LTO PGO=$PGO JOBS=$JOBS CCACHE=$CCACHE QEMU_CPU=$QEMU_CPU"
 
 echo "=== pacman full sync + deps (Arch is rolling: partial upgrade breaks) ==="
 # Reuse a persisted package cache via pacman's own --cachedir. (A bind mount would
@@ -132,7 +137,7 @@ if ! grep -q -- "-march=$MARCH" /work/bun/scripts/build/flags.ts; then
   exit 1
 fi
 
-echo "=== BUILD bun (profile=release-local, lto=$LTO, jobs=$JOBS) ==="
+echo "=== BUILD bun (profile=release-local, lto=$LTO, jobs=$JOBS, pgo=$PGO) ==="
 # The container runs as root over runner-owned files; without this git refuses to
 # read /work/bun ("dubious ownership"), getGitRevision() falls back to "unknown"
 # (7 chars) and Rust panics on SHA.split_at(9).
@@ -144,22 +149,65 @@ free -h || true
 df -h / || true
 
 # build.ts boolean overrides accept on/off, true/false, yes/no, 1/0.
-bun scripts/build.ts \
-  --profile=release-local \
-  --lto="$LTO" \
-  --debug-info=none \
-  --build-dir=build/release-local \
-  -j"$JOBS"
+# --pgo-generate / --pgo-use map to clang's -fprofile-generate/-fprofile-use and
+# rustc's -Cprofile-generate/-Cprofile-use, so the same flag reaches bun, JSC and
+# the Rust half.
+build_bun() { bun scripts/build.ts "$@"; }
+
+if [ "$PGO" = "on" ]; then
+  PGO_DIR=/work/pgo
+  rm -rf "$PGO_DIR"
+  mkdir -p "$PGO_DIR"
+
+  echo "=== PGO pass 1/2: instrumented build ==="
+  build_bun \
+    --profile=release-local \
+    --lto="$LTO" \
+    --debug-info=none \
+    --build-dir=build/pgo-gen \
+    --pgo-generate="$PGO_DIR" \
+    -j"$JOBS"
+  GEN=build/pgo-gen/bun
+  ls -la "$GEN"
+
+  echo "=== PGO training run (instrumented binary writes .profraw) ==="
+  # Instrumented builds are several times slower; the script is deliberately short.
+  LLVM_PROFILE_FILE="$PGO_DIR/%p-%m.profraw" "$GEN" /work/ci/pgo-train.mjs
+  echo "profile files: $(ls -1 "$PGO_DIR"/*.profraw 2>/dev/null | wc -l)"
+  ls -la "$PGO_DIR" | head -5
+
+  echo "=== merge profiles ==="
+  llvm-profdata merge -sparse "$PGO_DIR"/*.profraw -o "$PGO_DIR/merged.profdata"
+  ls -lh "$PGO_DIR/merged.profdata"
+
+  echo "=== PGO pass 2/2: profile-use build ==="
+  build_bun \
+    --profile=release-local \
+    --lto="$LTO" \
+    --debug-info=none \
+    --build-dir=build/pgo-use \
+    --pgo-use="$PGO_DIR/merged.profdata" \
+    -j"$JOBS"
+  BUILD_DIR=build/pgo-use
+else
+  build_bun \
+    --profile=release-local \
+    --lto="$LTO" \
+    --debug-info=none \
+    --build-dir=build/release-local \
+    -j"$JOBS"
+  BUILD_DIR=build/release-local
+fi
 
 echo "=== BUILD DONE ==="
-ls -la build/release-local/bun
-file build/release-local/bun || true
+ls -la "$BUILD_DIR/bun"
+file "$BUILD_DIR/bun" || true
 
 # ─────────────────────────────────────────────────────────────────────────────
 # VERIFY: static scan (informational) + QEMU runtime gate (hard, fails the build)
 # ─────────────────────────────────────────────────────────────────────────────
 echo "=== static scan (informational, sampled .text window) ==="
-BUN=build/release-local/bun
+BUN="$BUILD_DIR/bun"
 # Full disassembly of a ~140 MB binary costs minutes; a window is enough for flavour.
 read -r TEXT_VADDR TEXT_SIZE <<<"$(readelf -SW "$BUN" 2>/dev/null | awk '$2==".text"{print "0x"$4, "0x"$6; exit}')"
 if [ -n "${TEXT_VADDR:-}" ]; then
@@ -199,7 +247,7 @@ fi
 echo "=== package ==="
 rm -rf /work/bun/dist
 mkdir -p /work/bun/dist
-cp build/release-local/bun dist/bun
+cp "$BUILD_DIR/bun" dist/bun
 chmod 755 dist/bun
 before=$(stat -c%s dist/bun)
 strip --strip-all dist/bun
