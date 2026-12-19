@@ -142,8 +142,11 @@ static void *own_symbol(const char *want)
  * if the runtime itself bails out through quick_exit(). */
 static void flush_profiles(void)
 {
+    /* A second flush from the same process would rewrite the same
+     * LLVM_PROFILE_FILE and truncate the counters already written. */
+    static int flushed;
     static int in_flush;
-    if (in_flush) return;
+    if (flushed || in_flush) return;
     in_flush = 1;
 
     const char *env = getenv("PGO_FLUSH_VERBOSE");
@@ -162,6 +165,7 @@ static void flush_profiles(void)
 
     int ret = ((int (*)(void))write_file)();
     if (verbose) fprintf(stderr, SHIM_TAG "flushed profile (write_file=%p ret=%d)\n", write_file, ret);
+    if (ret == 0) flushed = 1;
     in_flush = 0;
 }
 

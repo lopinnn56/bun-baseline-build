@@ -99,7 +99,8 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 | 8 | `strip` + `SHA256SUMS` + `dist/` | 部署要校验 | 产物干净、可验签 |
 | 9 | 固定 `ubuntu-24.04` | `ubuntu-latest` 会漂移 | 可复现 |
 | 10 | 参数化 `march/lto/pgo/jobs/use_cache` | 一个工作流覆盖多场景 | 不用改文件 |
-| 11 | **PGO**（`--pgo-generate` / `--pgo-use`） | LLVM 按真实负载优化热点 | 典型 JS 引擎收益 5–20%，代价是两轮构建 |
+| 11 | **PGO**（`--pgo-generate` / `--pgo-use`） | LLVM 按真实负载优化热点 | 典型 JS 引擎收益 5–20%，代价是两轮构建；需要 `ci/pgo-flush.c`（见上节，bun 用 `quick_exit` 退出） |
+| 12 | **可复现基准**（`ci/bench.mjs`、`ci/bench-ab.mjs`） | 之前的性能数字是手敲的，别人无法复现，也无法判断改动有没有用 | 每个改动都能用同一份负载量出中位数/最小值，A/B 交叉跑以抵消热噪声 |
 
 关于**体积**：当前产物约 141 MB 且 `not stripped`，但 `.symtab`+`.strtab` 合计仅 ~56 KB，`strip` 省不了多少。体积主要来自 **关闭了 LTO**（跨 TU 死代码消除没了）。想要更小更快，把 `lto` 设为 `on`——代价是链接阶段耗时和内存大幅上升，4 核/16 GB runner 上很可能撞 350 分钟上限，建议配 larger runner。
 
@@ -115,7 +116,7 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 | 参数 | 默认 | 说明 |
 |------|------|------|
 | `march` | `x86-64` | `x86-64` = 只有 SSE2，实测**比 `core2` 快**；`core2` = 额外启用 SSSE3（实测更慢） |
-| `bun_ref` | 空 = 上游 main | **钉住 bun 的 commit / tag / 分支，短 SHA 也行（会自动展开）。这是目前最大的性能杠杆**，见下节实测 |
+| `bun_ref` | 空 = 钉住的快版本 `53b49df8318150f1acc5bbdbe88488d151d937f0` | **钉住 bun 的 commit / tag / 分支，短 SHA 也行（会自动展开）。这是目前最大的性能杠杆**，见下节实测。想跟随上游就显式填 `main` |
 | `pgo` | `off` | `on` = **两轮构建**（插桩 → 跑训练 → 按 profile 重建）。运行时有提升，代价是构建时间翻倍 |
 | `lto` | `off` | `on` = 更小更快，但构建慢很多、更吃内存 |
 | `jobs` | 空 = `nproc` | 并行编译数；内存吃紧时调到 2 |
@@ -139,11 +140,72 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
   如果你的用法完全不同，改 `ci/pgo-train.mjs` 再跑。
 - 产物名会变成 `bun-<march>-pgo-baseline`，方便和普通构建区分。
 - PGO 不改变指令集要求，仍然受 `march` 约束，`qemu -cpu core2duo` 门禁照跑。
+- 训练跑 3 轮（`PGO_ROUNDS` 可调），只是让计数不那么抖，几乎不花时间。
+
+#### 一个必须知道的坑：bun 用 `quick_exit()` 退出，`atexit` 永远不跑
+
+第一次把 PGO 接上（run 50561319173）时，插桩构建成功、训练脚本也跑完了，
+但 `/work/pgo` 里 **0 个 `.profraw`**，`llvm-profdata merge` 直接报错，整轮 54 分钟后红掉。
+
+根因不在构建参数：clang 的 `-fprofile-generate` 让 compiler-rt 的 profile runtime
+**在 `atexit` 钩子里**写 `.profraw`；而 bun 结束进程走的是 `quick_exit()`
+（bun 自己的链接参数里就有 `-Wl,--wrap=quick_exit`，见 `scripts/build/flags.ts` 和
+`src/jsc/bindings/workaround-missing-symbols.cpp`），`quick_exit` 只走 `at_quick_exit` 列表，
+`atexit` 钩子永远没有机会执行。在本机用原版 bun 1.5.0 直接复现：
+
+```
+$ LD_PRELOAD=atexit_probe.so bun --version
+ctor ran            <- 预加载库的构造函数跑了
+                    <- 它注册的 atexit 处理函数没跑
+$ LD_PRELOAD=exit_probe.so bun -e '1'    -> quick_exit
+```
+
+所以**没有任何编译开关能修好它**：profile 必须在进程被 `quick_exit` 拆掉之前，
+从进程内部主动刷出去。`ci/pgo-flush.c` 就是干这个的：
+
+- 以 `LD_PRELOAD` 注入，拦截 `quick_exit()` / `_exit()`；
+- 转发给 libc 之前，先调 compiler-rt 的 `__llvm_profile_write_file()`；
+- 该符号在 `libclang_rt.profile` 里是 `GLOBAL HIDDEN`，`dlsym()` 看不到，所以 shim
+  直接读自己的可执行文件（训练用的是未 strip 的二进制）的 `.symtab` 找到地址，
+  再用 `/proc/self/maps` 里的加载基址换算；
+- 顺带覆盖 bun 自己那层 `__wrap_quick_exit → dlsym(RTLD_NEXT, "quick_exit")` 的间接调用
+  （已用同样的 `-Wl,--wrap=quick_exit` 写法在本地验证过）。
+
+训练之后 `ci/build-arch.sh` 会核对：`.profraw` 数量、合并后的 profile 摘要，
+以及第二轮二进制里 `__llvm_profile_write_file` 已经消失、`.text.hot` 段确实出现——
+**没有这些证据就不算 PGO 生效**。
+
+### 基准：可复现的测量
+
+以前这里的性能数字是手敲命令跑出来的，既不能复现也没法判断某次改动到底有没有用。
+现在仓库里有同一份负载：
+
+```bash
+# 在目标机器上跑（绑核，减少调度抖动）
+taskset -c 0 ./bun ci/bench.mjs                      # 5 轮，打印表
+taskset -c 0 ./bun ci/bench.mjs --rounds=9 --json    # 机器可读
+```
+
+负载覆盖网关会踩到的路径：冷启动、JSON 编解码、UTF-8 编解码、正则、SHA-256、base64、
+`Bun.hash`、排序、JIT 密集数值循环、文件读写、本地 HTTP 往返（`Bun.serve` + `fetch`）。
+每个 phase 都刻意做小（几毫秒到几百毫秒），整轮几秒钟，方便反复跑。
+
+两个二进制对比用交叉跑，别用「先跑 A 再跑 B」——这台 Celeron 只有两个核、没有散热余量，
+谁后跑谁吃亏：
+
+```bash
+taskset -c 0 bun ci/bench-ab.mjs --a=./bun-baseline --b=./bun-pgo --runs=3 --rounds=9
+```
+
+它会交替调用两个二进制，把所有样本汇总后给出 median 和 min 两列的差异。
+**在这台机器上看 min 列**：median 会被桌面上别的东西（浏览器 WebKitWebProcess、编辑器、
+agent 自己）污染，min 不会。一个 phase 的 median 与 min 相差很大，说明这轮测的时候机器很忙。
 
 ### 实测：钉住上游比调 `-march` 重要得多
 
 同一台 Celeron E3200 上，用 magpie 网关的典型负载（JSON / UTF-8 / 正则 / base64 / hash / SHA-256 / 排序）
-绑核运行、各 5 轮取中位数，三份二进制对比：
+绑核运行、各 5 轮取中位数，三份二进制对比（这组数字是早期手测的，用来定方向；
+现在的基准脚本是上节的 `ci/bench.mjs`，两者负载不同，不能直接比绝对值）：
 
 | 构建 | bun 提交 | `-march` | 相对总耗时 |
 |------|----------|----------|-----------|
@@ -288,6 +350,13 @@ GitHub API 把它展开成完整提交再检出；解析不到时才原样传给
 - **ccache 命中率很低**
   确认 `clang` 解析到的是 `/usr/local/lib/ccache-shims/clang`（`command -v clang`），且 `CCACHE_DIR` 在挂载卷上（本仓库用 `/work/.ccache`）。构建目录路径变化由 `CCACHE_BASEDIR` + `CCACHE_NOHASHDIR` 抹平；WebKit 大量 `__DATE__/__TIME__` 靠 `CCACHE_SLOPPINESS` 放过。
 
+- **PGO 训练跑完，但 `/work/pgo` 里一个 `.profraw` 都没有**
+  bun 结束进程走 `quick_exit()`，而 compiler-rt 的 profile runtime 是在 `atexit` 里写文件的，
+  `quick_exit` 不跑 `atexit`。这不是构建参数的问题，加什么编译开关都没用。
+  修复是 `ci/pgo-flush.c`：`LD_PRELOAD` 拦截 `quick_exit`/`_exit`，先把
+  `__llvm_profile_write_file()` 调一遍（符号在 `.symtab` 里，`dlsym` 找不到）。
+  现在训练步骤强制带上它，并在合并前检查文件数；数量为 0 会直接带诊断信息失败。
+
 - **内存不足 / 超时**
   调低 `jobs`，或保持 `lto=off`，或改用 larger runner / self-hosted。
 
@@ -301,7 +370,11 @@ GitHub API 把它展开成完整提交再检出；解析不到时才原样传给
 ```
 .
 ├── .github/workflows/build-bun-baseline.yml   # CI：宿主准备 + 缓存 + 容器内构建 + 门禁 + 产物
-├── ci/build-arch.sh                            # 容器内：装依赖 + ccache + 预检 + 编译 + 门禁 + 打包
+├── ci/build-arch.sh                            # 容器内：装依赖 + ccache + 预检 + 编译（含 PGO 两轮）+ 门禁 + 打包
+├── ci/pgo-flush.c                              # LD_PRELOAD：bun 用 quick_exit 退出，靠它把 .profraw 刷出来
+├── ci/pgo-train.mjs                            # PGO 训练负载（贴近网关的真实路径）
+├── ci/bench.mjs                                # 可复现基准（单二进制）
+├── ci/bench-ab.mjs                             # 可复现基准（两个二进制交叉跑 A/B）
 ├── ci/verify-baseline.sh                       # 可本地跑的验收（qemu -cpu core2duo 实跑）
 ├── .gitignore
 └── README.md
