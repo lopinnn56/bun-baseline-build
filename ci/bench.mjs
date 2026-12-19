@@ -17,6 +17,12 @@
 // Reading the output: `median` is what to compare between binaries. `best`
 // shows the floor a quiet machine can hit (it is what the old README table
 // used), and a large gap between the two means the run was noisy.
+//
+// `cpu` is the same phase measured in process CPU time (user+sys) instead of
+// wall clock. On a two-core desktop that is busy with a browser and an editor,
+// wall clock moves by +-13% between two runs of the SAME binary (measured with
+// ci/bench-ab.mjs on itself); CPU time barely moves. Prefer `cpu` when the
+// numbers matter and treat a wall-clock delta under ~10% as noise.
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -168,6 +174,11 @@ function measureStartup() {
   return samples;
 }
 
+const cpuMs = () => {
+  const { user, system } = process.cpuUsage();
+  return (user + system) / 1000;
+};
+
 const median = xs => {
   const sorted = [...xs].sort((a, b) => a - b);
   const mid = sorted.length >> 1;
@@ -183,29 +194,54 @@ for (const { fn } of phases) await fn();
 await httpPhase();
 
 const samples = new Map(phases.map(({ name }) => [name, []]));
+const cpuSamples = new Map(phases.map(({ name }) => [name, []]));
 samples.set("http", []);
+cpuSamples.set("http", []);
 const roundTotals = [];
+const roundCpuTotals = [];
 
 for (let round = 1; round <= rounds; round++) {
   let total = 0;
+  let cpuTotal = 0;
   for (const { name, fn } of phases) {
+    const cpuStarted = cpuMs();
     const started = performance.now();
     const sink = await fn();
     const elapsed = performance.now() - started;
+    const cpuElapsed = cpuMs() - cpuStarted;
     if (typeof sink !== "number" || !Number.isFinite(sink)) throw new Error(`${name} returned ${sink}`);
     samples.get(name).push(elapsed);
+    cpuSamples.get(name).push(cpuElapsed);
     total += elapsed;
+    cpuTotal += cpuElapsed;
   }
+  const cpuStarted = cpuMs();
   const started = performance.now();
   await httpPhase();
   const httpElapsed = performance.now() - started;
+  const httpCpu = cpuMs() - cpuStarted;
   samples.get("http").push(httpElapsed);
+  cpuSamples.get("http").push(httpCpu);
   total += httpElapsed;
+  cpuTotal += httpCpu;
   roundTotals.push(total);
-  if (!asJson) console.error(`round ${round}/${rounds}: ${fmt(total)} ms`);
+  roundCpuTotals.push(cpuTotal);
+  if (!asJson) console.error(`round ${round}/${rounds}: ${fmt(total)} ms wall, ${fmt(cpuTotal)} ms cpu`);
 }
 
 const startup = measureStartup();
+const phaseReport = (name, wall, cpu) => ({
+  name,
+  median: median(wall),
+  best: best(wall),
+  samples: wall,
+  // startup runs in child processes, so its CPU time is not ours to measure.
+  cpuMedian: cpu ? median(cpu) : undefined,
+  cpuBest: cpu ? best(cpu) : undefined,
+  cpuSamples: cpu,
+  unit: "ms",
+});
+
 const report = {
   label,
   bun: Bun.version,
@@ -213,23 +249,18 @@ const report = {
   rounds,
   startup,
   phases: [
-    { name: "startup", median: median(startup), best: best(startup), samples: startup, unit: "ms" },
-    ...phases.map(({ name }) => ({
-      name,
-      median: median(samples.get(name)),
-      best: best(samples.get(name)),
-      samples: samples.get(name),
-      unit: "ms",
-    })),
-    {
-      name: "http",
-      median: median(samples.get("http")),
-      best: best(samples.get("http")),
-      samples: samples.get("http"),
-      unit: "ms",
-    },
+    phaseReport("startup", startup, undefined),
+    ...phases.map(({ name }) => phaseReport(name, samples.get(name), cpuSamples.get(name))),
+    phaseReport("http", samples.get("http"), cpuSamples.get("http")),
   ],
-  total: { median: median(roundTotals), best: best(roundTotals), samples: roundTotals, unit: "ms" },
+  total: {
+    median: median(roundTotals),
+    best: best(roundTotals),
+    samples: roundTotals,
+    cpuMedian: median(roundCpuTotals),
+    cpuSamples: roundCpuTotals,
+    unit: "ms",
+  },
 };
 
 rmSync(scratch, { recursive: true, force: true });
@@ -238,10 +269,20 @@ if (asJson) {
   console.log(JSON.stringify(report, null, 2));
 } else {
   const width = Math.max(...report.phases.map(p => p.name.length), "phase".length);
+  const col = (value) => (value === undefined ? "-" : fmt(value));
   console.log(`${report.label}  (bun ${report.bun}, ${rounds} rounds)`);
-  console.log(`${"phase".padEnd(width)}  ${"median".padStart(8)}  ${"best".padStart(8)}`);
+  console.log(
+    `${"phase".padEnd(width)}  ${"wall med".padStart(9)} ${"wall min".padStart(9)}` +
+      `  ${"cpu med".padStart(8)} ${"cpu min".padStart(8)}`,
+  );
   for (const p of report.phases) {
-    console.log(`${p.name.padEnd(width)}  ${fmt(p.median).padStart(8)}  ${fmt(p.best).padStart(8)}`);
+    console.log(
+      `${p.name.padEnd(width)}  ${fmt(p.median).padStart(9)} ${fmt(p.best).padStart(9)}` +
+        `  ${col(p.cpuMedian).padStart(8)} ${col(p.cpuBest).padStart(8)}`,
+    );
   }
-  console.log(`${"total (ex startup)".padEnd(width)}  ${fmt(report.total.median).padStart(8)}  ${fmt(report.total.best).padStart(8)}`);
+  console.log(
+    `${"total (ex startup)".padEnd(width)}  ${fmt(report.total.median).padStart(9)} ${fmt(report.total.best).padStart(9)}` +
+      `  ${col(report.total.cpuMedian).padStart(8)} ${col(best(report.total.cpuSamples)).padStart(8)}`,
+  );
 }
