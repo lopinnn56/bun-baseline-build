@@ -7,7 +7,11 @@ on:
         description: "CPU target (core2 = SSSE3, matches Celeron/Pentium Wolfdale; x86-64 = SSE2 only)"
         type: choice
         options: [core2, x86-64]
-        default: core2
+        default: x86-64
+      bun_ref:
+        description: "Pin bun to a commit/tag/branch (empty = upstream main). Pinning matters: main regressed ~40% between Dec 13 and Dec 19 on the gateway workload."
+        type: string
+        default: ""
       lto:
         description: "LTO (on = smaller + faster binary, but much slower link and more RAM)"
         type: choice
@@ -29,10 +33,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MARCH: ${{ inputs.march || 'core2' }}
+  MARCH: ${{ inputs.march || 'x86-64' }}
   LTO: ${{ inputs.lto || 'off' }}
   JOBS: ${{ inputs.jobs }}
   USE_CACHE: ${{ github.event_name == 'push' && 'true' || inputs.use_cache }}
+  BUN_REF: ${{ inputs.bun_ref }}
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 5G
 
@@ -78,6 +83,16 @@ jobs:
           repository: oven-sh/bun
           path: bun
           fetch-depth: 1
+          ref: ${{ inputs.bun_ref }}
+
+      - name: Record bun revision
+        id: bunrev
+        working-directory: bun
+        run: |
+          set -euxo pipefail
+          REV=$(git rev-parse HEAD)
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
+          echo "bun HEAD=$REV (requested ref='${{ inputs.bun_ref }}')"
 
       - name: Resolve WebKit commit (bun's pinned SHA)
         id: webkit
@@ -241,6 +256,7 @@ jobs:
             echo "| march | \`$MARCH\` |"
             echo "| lto | \`$LTO\` |"
             echo "| jobs | \`${JOBS:-nproc}\` |"
+            echo "| bun | \`${{ steps.bunrev.outputs.rev }}\` |"
             echo "| webkit | \`${{ steps.webkit.outputs.sha }}\` |"
             if [ -f bun/dist/SHA256SUMS ]; then
               echo "| sha256 | \`$(cut -d' ' -f1 bun/dist/SHA256SUMS)\` |"
