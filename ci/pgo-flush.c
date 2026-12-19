@@ -120,7 +120,9 @@ static void *own_symbol(const char *want)
         eh->e_shoff && (off_t)(eh->e_shoff + (off_t)eh->e_shnum * (off_t)eh->e_shentsize) <= st.st_size) {
         const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
         for (int i = 0; i < eh->e_shnum && !result; i++) {
-            if (sh[i].sh_type != SHT_SYMTAB || !sh[i].sh_link) continue;
+            /* .symtab is where a bun-profile keeps everything; .dynsym is the
+             * fallback for a binary that exported the runtime. */
+            if ((sh[i].sh_type != SHT_SYMTAB && sh[i].sh_type != SHT_DYNSYM) || !sh[i].sh_link) continue;
             const Elf64_Sym *sym = (const Elf64_Sym *)(base + sh[i].sh_offset);
             const char *str = base + sh[sh[i].sh_link].sh_offset;
             size_t count = sh[i].sh_size / sizeof *sym;

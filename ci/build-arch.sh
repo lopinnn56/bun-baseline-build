@@ -182,29 +182,50 @@ if [ "$PGO" = "on" ]; then
     --build-dir=build/pgo-gen \
     --pgo-generate="$PGO_DIR" \
     -j"$JOBS"
-  GEN=build/pgo-gen/bun
+  # bun's build links `bun-profile`, then strips a *copy* into `bun`
+  # (scripts/build/bun.ts: "the input exe is never stripped in-place"). The
+  # stripped `bun` keeps essentially no .symtab -- a shipped bun has ~1.2 k
+  # dynamic symbols and nothing else -- and the flush shim below needs .symtab
+  # to find compiler-rt's hidden __llvm_profile_write_file. So train the
+  # unstripped bun-profile.
+  echo "=== build dir ==="
+  ls -la build/pgo-gen/ | head -8
+  GEN=build/pgo-gen/bun-profile
+  if [ ! -x "$GEN" ]; then
+    echo "WARN: $GEN not found; falling back to the stripped build/pgo-gen/bun"
+    GEN=build/pgo-gen/bun
+  fi
   ls -la "$GEN"
 
-  # Fail fast, not 50 minutes of build later at llvm-profdata: did the
-  # instrumentation actually reach the link?
+  # Fail fast, not 50 minutes of build later at llvm-profdata: is the binary
+  # actually instrumented, and can the shim resolve the writer?
   #
   # Dump the symbols to a file first. `nm -a big | grep -q pattern` looks right
   # and is a trap under `set -o pipefail`: grep exits on the first match, nm dies
-  # of SIGPIPE, and the pipeline reports failure -- so a symbol that *is* present
+  # of SIGPIPE, and the pipeline reports failure -- a symbol that *is* present
   # reads as absent. That false negative failed the first run of this check.
-  echo "=== instrumentation check on pass-1 binary ==="
+  #
+  # The section check is strip-proof: instrumentation leaves __llvm_prf_* behind
+  # even when every symbol is gone.
+  echo "=== instrumentation check on the training binary ==="
   NM_DUMP=/tmp/pgo-gen.nm
   nm -a "$GEN" >"$NM_DUMP" 2>/dev/null || true
-  echo "symbols in binary: $(wc -l <"$NM_DUMP")"
-  if ! grep -q '__llvm_profile_write_file' "$NM_DUMP"; then
-    echo "ERROR: $GEN carries no __llvm_profile_write_file"
-    echo "       -fprofile-generate never made it into the linked binary."
-    echo "       Check scripts/build/flags.ts for the 'PGO (compile-side)' and"
-    echo "       'PGO (link-side)' entries before blaming this script."
-    echo "       profile-ish symbols seen: $(grep -c 'llvm_profile' "$NM_DUMP" || true)"
+  PRF_SECTIONS=$(readelf -SW "$GEN" 2>/dev/null | grep -c '__llvm_prf' || true)
+  PROFILE_SYMS=$(grep -c '__llvm_profile' "$NM_DUMP" || true)
+  echo "symbols: $(wc -l <"$NM_DUMP"); profile sections: $PRF_SECTIONS; profile symbols: $PROFILE_SYMS"
+  if [ "$PRF_SECTIONS" -eq 0 ]; then
+    echo "ERROR: $GEN has no __llvm_prf_* sections -- it is not instrumented."
+    echo "       -fprofile-generate never made it into the built binary; check"
+    echo "       scripts/build/flags.ts ('PGO (compile-side)' / 'PGO (link-side)')."
     exit 1
   fi
-  echo "profile symbols in binary: $(grep -c '__llvm_profile' "$NM_DUMP" || true)"
+  if [ "$PROFILE_SYMS" -eq 0 ]; then
+    echo "ERROR: $GEN is instrumented but has no .symtab left, so the flush shim"
+    echo "       cannot resolve compiler-rt's hidden __llvm_profile_write_file."
+    echo "       Training would write no .profraw. Train bun-profile (unstripped),"
+    echo "       not the stripped bun."
+    exit 1
+  fi
 
   echo "=== PGO training run ($PGO_ROUNDS rounds) ==="
   # The instrumented binary is several times slower, so the script is short; a
@@ -252,13 +273,15 @@ if [ "$PGO" = "on" ]; then
   # Evidence that the profile was consumed rather than silently ignored: the
   # runtime is gone, and the linker keeps the profile's .text.hot sections.
   echo "=== profile-use evidence ==="
-  nm -a "$BUILD_DIR/bun" >/tmp/pgo-use.nm 2>/dev/null || true
-  if grep -q '__llvm_profile_write_file' /tmp/pgo-use.nm; then
-    echo "WARNING: pass-2 binary still carries the profiling runtime"
+  # Section check, not symbols: the shipped bun is stripped.
+  USE_SECTIONS=$(readelf -SW "$BUILD_DIR/bun" 2>/dev/null | grep -c '__llvm_prf' || true)
+  if [ "$USE_SECTIONS" -ne 0 ]; then
+    echo "WARNING: pass-2 binary still carries $USE_SECTIONS __llvm_prf_* sections (instrumentation did not go away)"
   else
-    echo "no profiling runtime in pass-2 binary (expected)"
+    echo "no instrumentation sections in pass-2 binary (expected)"
   fi
   echo -n ".text.hot sections in pass-2 binary: "; readelf -SW "$BUILD_DIR/bun" 2>/dev/null | grep -c '\.text\.hot' || true
+
 else
   build_bun \
     --profile=release-local \

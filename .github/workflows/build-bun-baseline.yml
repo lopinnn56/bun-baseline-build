@@ -318,7 +318,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bun-${{ env.MARCH }}${{ env.PGO == 'on' && '-pgo' || '' }}-baseline
+          # lto in the name too: an lto=on and an lto=off build are otherwise
+          # indistinguishable in the artifacts list (they were both
+          # "bun-x86-64-baseline" before this).
+          name: bun-${{ env.MARCH }}${{ env.LTO == 'on' && '-lto' || '' }}${{ env.PGO == 'on' && '-pgo' || '' }}-baseline
           path: bun/dist/
           if-no-files-found: warn
           retention-days: 30
