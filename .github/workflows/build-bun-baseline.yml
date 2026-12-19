@@ -1,19 +1,53 @@
-name: Build Bun for x86-64 baseline (Penryn) - Arch container
+name: Build Bun for x86-64 Core 2 / baseline
 
 on:
   workflow_dispatch:
+    inputs:
+      march:
+        description: "CPU target (core2 = SSSE3, matches Celeron/Pentium Wolfdale; x86-64 = SSE2 only)"
+        type: choice
+        options: [core2, x86-64]
+        default: core2
+      lto:
+        description: "LTO (on = smaller + faster binary, but much slower link and more RAM)"
+        type: choice
+        options: ["off", "on"]
+        default: "off"
+      jobs:
+        description: "Parallel compile jobs (empty = nproc)"
+        type: string
+        default: ""
+      use_cache:
+        description: "Reuse ccache / WebKit / bootstrap-bun caches"
+        type: boolean
+        default: true
   push:
-    branches: [ main ]
+    branches: [main]
 
 concurrency:
   group: bun-baseline-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  MARCH: ${{ inputs.march || 'core2' }}
+  LTO: ${{ inputs.lto || 'off' }}
+  JOBS: ${{ inputs.jobs }}
+  USE_CACHE: ${{ github.event_name == 'push' && 'true' || inputs.use_cache }}
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 5G
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Pin the image: ubuntu-latest moves and has silently changed compilers before.
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
+      - name: Runner info
+        run: |
+          nproc
+          free -h
+          df -h /
+
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
         with:
@@ -34,7 +68,6 @@ jobs:
           sudo swapon /swap2file
           swapon --show
           free -h
-          df -h /
 
       - name: Checkout this repo (build script)
         uses: actions/checkout@v4
@@ -46,54 +79,144 @@ jobs:
           path: bun
           fetch-depth: 1
 
-      - name: Patch CPU target -> x86-64 baseline (no SSE4.2)
+      - name: Resolve WebKit commit (bun's pinned SHA)
+        id: webkit
         working-directory: bun
         run: |
           set -euxo pipefail
-          grep -rl -- '-march=nehalem' . | xargs -r sed -i 's/-march=nehalem/-march=x86-64/g'
-          grep -n -- '-march=x86-64' scripts/build/flags.ts
+          SHA=$(grep -oP 'WEBKIT_VERSION = "\K[0-9a-f]+' scripts/build/deps/webkit.ts)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "WebKit commit: $SHA"
+
+      # ── caches ─────────────────────────────────────────────────────────────
+      - name: Cache ccache
+        if: env.USE_CACHE == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ env.MARCH }}-${{ env.LTO }}-${{ hashFiles('ci/build-arch.sh', '.github/workflows/build-bun-baseline.yml') }}
+          restore-keys: |
+            ccache-${{ env.MARCH }}-${{ env.LTO }}-
+            ccache-${{ env.MARCH }}-
+
+      - name: Cache WebKit checkout
+        if: env.USE_CACHE == 'true'
+        uses: actions/cache@v4
+        with:
+          path: WebKit
+          key: webkit-${{ steps.webkit.outputs.sha }}
+
+      - name: Cache bootstrap bun
+        if: env.USE_CACHE == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun
+          key: bootstrap-bun-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Prepare cache dirs
+        run: |
+          set -euxo pipefail
+          mkdir -p "$CCACHE_DIR" "$GITHUB_WORKSPACE/.pacman-cache"
+
+      # ── patch the CPU target ───────────────────────────────────────────────
+      - name: Patch CPU target
+        working-directory: bun
+        run: |
+          set -euxo pipefail
+          # The single source of truth for the x64 target flag.
+          sed -i "s/-march=nehalem/-march=$MARCH/g" scripts/build/flags.ts
+          # Belt and braces for any other *build-config* file that pins it (docs and
+          # tests are left alone on purpose: rewriting prose breaks nothing but noise,
+          # and rewriting test assertions can break the suite).
+          grep -rl -- '-march=nehalem' scripts .github 2>/dev/null | xargs -r sed -i "s/-march=nehalem/-march=$MARCH/g" || true
+          echo "--- resulting x64 target flag ---"
+          grep -n -- "-march=" scripts/build/flags.ts | head -20
+          if ! grep -q -- "-march=$MARCH" scripts/build/flags.ts; then
+            echo "ERROR: patch did not take"; exit 1
+          fi
+          # Anything still forcing SSE4.2 would undo the whole point.
+          if grep -rn -- '-msse4.2\|-mpopcnt' scripts/build 2>/dev/null; then
+            echo "ERROR: post-baseline flags still present in scripts/build"; exit 1
+          fi
 
       - name: Clone WebKit (JSC) at bun's pinned commit
         working-directory: bun
         run: |
           set -euxo pipefail
-          SHA=$(grep -oP 'WEBKIT_VERSION = "\K[0-9a-f]+' scripts/build/deps/webkit.ts)
-          echo "WebKit commit: $SHA"
+          SHA="${{ steps.webkit.outputs.sha }}"
           mkdir -p ../WebKit && cd ../WebKit
+          if [ -f bun-webkit-sha ] && [ "$(cat bun-webkit-sha)" = "$SHA" ]; then
+            echo "WebKit checkout already at $SHA (cache hit)"
+            exit 0
+          fi
+          rm -rf .[!.]* * 2>/dev/null || true
           git init -q
-          git remote add origin https://github.com/oven-sh/WebKit.git
+          git remote add origin https://github.com/oven-sh/WebKit.git 2>/dev/null || true
           if ! git fetch --depth 1 origin "$SHA"; then git fetch origin "$SHA"; fi
           git checkout -q FETCH_HEAD
+          echo "$SHA" > bun-webkit-sha
           git log --oneline -1
+          # Belt and braces: bun builds WebKit from source with bun's own flags, but
+          # WebKit's lanes.mjs also hard-codes -march=nehalem for its prebuilt lanes.
+          # Neutralise it in case any recipe reads it.
+          grep -rl -- '-march=nehalem' . 2>/dev/null | xargs -r sed -i "s/-march=nehalem/-march=$MARCH/g" || true
+          grep -rn -- '-march=nehalem' .github/scripts/lanes.mjs 2>/dev/null || echo "lanes.mjs neutralised"
 
-      - name: Build inside Arch Linux container (baseline x86-64 libstdc++)
+      # ── build ──────────────────────────────────────────────────────────────
+      - name: Build inside Arch Linux container
         run: |
           set -euxo pipefail
           docker pull archlinux:latest
           docker run --rm \
+            --init \
+            -e MARCH \
+            -e LTO \
+            -e JOBS \
+            -e CCACHE_DIR=/work/.ccache \
+            -e CCACHE_MAXSIZE \
             -v "${{ github.workspace }}:/work" \
             archlinux:latest /bin/bash /work/ci/build-arch.sh
 
-      - name: Static scan for post-baseline opcodes (informational)
-        working-directory: bun
+      - name: Static scan for post-baseline opcodes (informational, sampled)
+        if: always()
         continue-on-error: true
         run: |
-          BUN=build/release-local/bun
-          echo "== SSE4.2 mnemonics =="; objdump -d "$BUN" 2>/dev/null | grep -cE '\b(popcnt|pcmpistri|pcmpestri|pcmpgtq|crc32|ptest)\b' || true
-          echo "== AVX mnemonics =="; objdump -d "$BUN" 2>/dev/null | grep -cE '\bv[a-z0-9]+\s+%[yz]mm' || true
+          BUN=bun/build/release-local/bun
+          [ -f "$BUN" ] || exit 0
+          read -r V S <<<"$(readelf -SW "$BUN" | awk '$2==".text"{print "0x"$4, "0x"$6; exit}')"
+          [ -n "${V:-}" ] || exit 0
+          START=$((V)); S=$((S)); WINDOW=$((0x800000)); [ "$S" -lt "$WINDOW" ] && WINDOW=$S
+          END=$((START+WINDOW))
+          echo "== .text window $START..$END of $S bytes =="
+          echo -n "SSE4.2 mnemonics: "; objdump -d -j .text --start-address="$START" --stop-address="$END" "$BUN" | grep -cE '\b(popcnt|pcmpistri|pcmpestri|pcmpgtq|crc32|ptest)\b' || true
+          echo -n "AVX mnemonics:    "; objdump -d -j .text --start-address="$START" --stop-address="$END" "$BUN" | grep -cE '\bv[a-z0-9]+\s+%[yz]mm' || true
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### bun baseline build"
+            echo ""
+            echo "| item | value |"
+            echo "|---|---|"
+            echo "| march | \`$MARCH\` |"
+            echo "| lto | \`$LTO\` |"
+            echo "| jobs | \`${JOBS:-nproc}\` |"
+            echo "| webkit | \`${{ steps.webkit.outputs.sha }}\` |"
+            if [ -f bun/dist/SHA256SUMS ]; then
+              echo "| sha256 | \`$(cut -d' ' -f1 bun/dist/SHA256SUMS)\` |"
+              echo "| size | $(du -h bun/dist/bun | cut -f1) |"
+            fi
+            echo ""
+            echo "Runtime gate: \`qemu -cpu core2duo\` (SSSE3, no SSE4.1/SSE4.2/AVX)."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bun-x86-64-baseline
-          path: bun/build/release-local/bun
+          name: bun-${{ env.MARCH }}-baseline
+          path: bun/dist/
           if-no-files-found: warn
-
-      - name: Install qemu-user and verify runs on Penryn (informational)
-        continue-on-error: true
-        run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user
-          BUN="${{ github.workspace }}/bun/build/release-local/bun"
-          file "$BUN"
-          qemu-x86_64 -cpu Penryn -L / "$BUN" --version || echo "qemu Penryn --version failed"
+          retention-days: 30
+          compression-level: 6
