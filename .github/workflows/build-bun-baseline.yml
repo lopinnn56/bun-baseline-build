@@ -84,9 +84,28 @@ jobs:
         working-directory: bun
         run: |
           set -euxo pipefail
-          SHA=$(grep -oP 'WEBKIT_VERSION = "\K[0-9a-f]+' scripts/build/deps/webkit.ts)
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "WebKit commit: $SHA"
+          FILE=scripts/build/deps/webkit.ts
+          test -f "$FILE"
+          # WEBKIT_VERSION changed shape upstream: it used to be a bare 40-hex SHA,
+          # now it can be a release tag ("autobuild-<sha>"). Take the whole literal,
+          # then pull the commit out of it. Matching hex straight after the quote is
+          # what broke run #11: on "autobuild-98ba…" it matched just "a".
+          RAW=$(sed -n 's/.*WEBKIT_VERSION = "\([^"]*\)".*/\1/p' "$FILE" | head -1)
+          if [ -z "$RAW" ]; then
+            echo "ERROR: WEBKIT_VERSION not found in $FILE"
+            exit 1
+          fi
+          SHA=$(printf '%s\n' "$RAW" | grep -oE '[0-9a-f]{40}' | head -1 || true)
+          if [ -z "$SHA" ] || [ "${#SHA}" -ne 40 ]; then
+            echo "ERROR: WEBKIT_VERSION='$RAW' carries no 40-hex commit"
+            exit 1
+          fi
+          echo "WEBKIT_VERSION=$RAW"
+          echo "WebKit commit=$SHA"
+          {
+            echo "raw=$RAW"
+            echo "sha=$SHA"
+          } >> "$GITHUB_OUTPUT"
 
       # ── caches ─────────────────────────────────────────────────────────────
       - name: Cache ccache
@@ -143,7 +162,12 @@ jobs:
         working-directory: bun
         run: |
           set -euxo pipefail
+          RAW="${{ steps.webkit.outputs.raw }}"
           SHA="${{ steps.webkit.outputs.sha }}"
+          if [ "${#SHA}" -ne 40 ]; then
+            echo "ERROR: refusing to fetch WebKit with sha='$SHA' (raw='$RAW')"
+            exit 1
+          fi
           mkdir -p ../WebKit && cd ../WebKit
           if [ -f bun-webkit-sha ] && [ "$(cat bun-webkit-sha)" = "$SHA" ]; then
             echo "WebKit checkout already at $SHA (cache hit)"
@@ -152,8 +176,23 @@ jobs:
           rm -rf .[!.]* * 2>/dev/null || true
           git init -q
           git remote add origin https://github.com/oven-sh/WebKit.git 2>/dev/null || true
-          if ! git fetch --depth 1 origin "$SHA"; then git fetch origin "$SHA"; fi
-          git checkout -q FETCH_HEAD
+          # Fetch by commit first (the path run #10 proved works on CI), then by the
+          # release tag, then unhurried.
+          if git fetch --depth 1 origin "$SHA"; then
+            echo "fetched commit $SHA"
+          elif git fetch --depth 1 origin "refs/tags/$RAW"; then
+            echo "fetched tag $RAW"
+          else
+            echo "shallow fetches failed, trying a full fetch"
+            git fetch origin "$SHA"
+          fi
+          # Peel: an annotated tag's FETCH_HEAD is the tag object, not a tree.
+          COMMIT=$(git rev-parse "FETCH_HEAD^{commit}")
+          if [ "$COMMIT" != "$SHA" ]; then
+            echo "ERROR: fetched $COMMIT but WEBKIT_VERSION pins $SHA"
+            exit 1
+          fi
+          git checkout -q "$COMMIT"
           echo "$SHA" > bun-webkit-sha
           git log --oneline -1
           # Belt and braces: bun builds WebKit from source with bun's own flags, but

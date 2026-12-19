@@ -206,6 +206,20 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 - **qemu 报告非法指令**
   说明补丁没生效或目标选错。检查 `flags.ts` 里的 `-march=`，并用 `./ci/verify-baseline.sh` 复现；注意 `Penryn` 模型比 Celeron 宽松，别用它当门禁。
 
+- **`Clone WebKit` 步骤 1 秒就红（`git fetch origin a` 之类的怪 refspec）**
+  上游把 `WEBKIT_VERSION` 从裸 40 位 SHA 改成了发布标签：`"autobuild-<sha>"`。
+  原来那句 `grep -oP 'WEBKIT_VERSION = "\K[0-9a-f]+'` 在 `autobuild-…` 上只会匹配到首字母 `a`，
+  于是 `git fetch` 拿着 `a` 去拉，秒失败（run #11 就是这么挂的）。
+  现在分两步：先用 `sed` 取整个字符串字面量，再用 `grep -oE '[0-9a-f]{40}'` 从里面抠 commit；
+  取不到 40 位就显式报错，不会静默传空值。克隆时优先拉 `refs/tags/<标签>`，
+  退回裸 commit，最后才全量 fetch，并且**校验拿到的 commit 与钉住的值一致**。
+
+- **`WEBKIT_VERSION` 又变格式了**
+  只看一处：`scripts/build/deps/webkit.ts` 的 `WEBKIT_VERSION`。解析规则与校验都在
+  workflow 的「Resolve WebKit commit」和「Clone WebKit」两步里，改那两处即可。
+  本地源码构建仍受支持（`release-local` → `webkit: "local"` → `$BUN_WEBKIT_PATH`），
+  但检出必须包含支持 AoT 的 JavaScriptCore。
+
 - **ccache 命中率很低**
   确认 `clang` 解析到的是 `/usr/local/lib/ccache-shims/clang`（`command -v clang`），且 `CCACHE_DIR` 在挂载卷上（本仓库用 `/work/.ccache`）。构建目录路径变化由 `CCACHE_BASEDIR` + `CCACHE_NOHASHDIR` 抹平；WebKit 大量 `__DATE__/__TIME__` 靠 `CCACHE_SLOPPINESS` 放过。
 
