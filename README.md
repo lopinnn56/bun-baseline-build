@@ -102,7 +102,9 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 | 11 | **PGO**（`--pgo-generate` / `--pgo-use`） | LLVM 按真实负载优化热点 | 典型 JS 引擎收益 5–20%，代价是两轮构建；需要 `ci/pgo-flush.c`（见上节，bun 用 `quick_exit` 退出） |
 | 12 | **可复现基准**（`ci/bench.mjs`、`ci/bench-ab.mjs`） | 之前的性能数字是手敲的，别人无法复现，也无法判断改动有没有用 | 每个改动都能用同一份负载量出中位数/最小值，A/B 交叉跑以抵消热噪声 |
 
-关于**体积**：当前产物约 141 MB 且 `not stripped`，但 `.symtab`+`.strtab` 合计仅 ~56 KB，`strip` 省不了多少。体积主要来自 **关闭了 LTO**（跨 TU 死代码消除没了）。想要更小更快，把 `lto` 设为 `on`——代价是链接阶段耗时和内存大幅上升，4 核/16 GB runner 上很可能撞 350 分钟上限，建议配 larger runner。
+关于**体积**：当前产物约 141 MB（`.text` 约 117.6 MB）且 `not stripped`，但 `.symtab`+`.strtab` 合计仅 ~56 KB，`strip` 省不了多少。
+目标 CPU 的 L1i 只有 32 KB、L2 只有 1 MB，141 MB 的代码基本全冷——这正是 PGO/LTO
+（布局与跨 TU 内联）值得做的依据。体积主要来自 **关闭了 LTO**（跨 TU 死代码消除没了）。想要更小更快，把 `lto` 设为 `on`——代价是链接阶段耗时和内存大幅上升，4 核/16 GB runner 上很可能撞 350 分钟上限，建议配 larger runner。
 
 ---
 
@@ -218,6 +220,11 @@ agent 自己）污染，min 不会。一个 phase 的 median 与 min 相差很�
 
 - **C 对 A = +42%** → 几乎全部退化来自**上游 bun 本身**（12-13 → 12-19），与指令集无关。
   连 `sort`（不含 SIMD）都慢了 29%，说明是运行时层面的变化。
+- ⚠ 注意 A 与 C 之间还有**第二个变量**：两者钉的 WebKit 也不同（A 是 `e565ef9f…`，
+  C 是 `autobuild-98ba515…`）。所以「上游慢了 42%」是 **bun + JSC 的合计**，
+  不能全记在 bun 头上；要做干净的 commit 矩阵，得固定 WebKit 再逐段换 bun。
+  好消息是 ccache 的 key 里不含 `bun_ref`，同一份 WebKit 的候选提交可以共享
+  WebKit/JSC 的目标文件，矩阵的主要代价只在 bun + Rust 那一半。
 - **D 对 A = +4.1%（中位数）／+8.6%（最好成绩）** → 这是**唯一干净的一组**：同一个 bun 提交，
   只差 `-march`。`core2` 不但没有收益，在几个哈希/序列化热点上明显更慢：
 
@@ -313,6 +320,33 @@ GitHub API 把它展开成完整提交再检出；解析不到时才原样传给
 5. 旧 qemu 包装保留作回退。
 
 > 换 bun 后，正在运行的服务**必须重启**才会用上新二进制；插件宿主是它的子进程，重启父进程才会一起换。
+
+#### 运行时开关：只有两个值得开，而且都是环境变量
+
+同一台机器上（`taskset -c 0`，CPU 时间 5 次中位数）量过一圈 bun 的运行时开关，
+结论是**大部分没用，个别还有害**：
+
+| 开关 | 结果 | 结论 |
+|---|---|---|
+| `MIMALLOC_ALLOW_THP=1` | CPU −3.2%，RSS +2.5% | **唯一稳定为正的**，写进包装脚本 |
+| `MIMALLOC_PURGE_DELAY=-1` | CPU −2.1%，RSS 上升 | 拿内存换 CPU，内存够就开 |
+| `--smol` | CPU **+3.0%**，RSS **+5%** | 反效果，别用 |
+| `BUN_JSC_useJIT=0` | CPU **+37.6%**（regex +245%） | 绝对不要关 JIT |
+| `BUN_JSC_useConcurrentJIT=0` / `numberOfGCMarkers=1` | −1.7% / −3.2% | 与噪声同量级，不当结论 |
+
+包装脚本示例：
+
+```bash
+#!/bin/sh
+export MIMALLOC_ALLOW_THP=1
+export MIMALLOC_PURGE_DELAY=-1
+export BUN_INSTALL_CACHE_DIR="$HOME/.cache/bun"
+exec "$HOME/.local/share/magpie-native/bun" "$@"
+```
+
+顺带一个反直觉的结论：**启动不是瓶颈**。`--version` 约 59 ms CPU / 71 MB RSS，
+`-e 1` 约 74 ms / 96 MB。常驻服务想变快只能靠热路径和代码布局（PGO/LTO），
+所以别把时间花在压缩启动上。
 
 ---
 
