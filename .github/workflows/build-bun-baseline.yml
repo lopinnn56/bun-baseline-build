@@ -77,13 +77,36 @@ jobs:
       - name: Checkout this repo (build script)
         uses: actions/checkout@v4
 
+      - name: Resolve bun ref to a full commit
+        id: bunref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.bun_ref }}"
+          if [ -z "$REF" ]; then
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            echo "no bun_ref given: following upstream's default branch"
+            exit 0
+          fi
+          # actions/checkout wants a full SHA, a tag or a branch -- not an
+          # abbreviated SHA, which is what people naturally paste. Let GitHub
+          # expand it.
+          if SHA=$(gh api "repos/oven-sh/bun/commits/$REF" -q .sha 2>/dev/null) && [ -n "$SHA" ]; then
+            echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+            echo "resolved bun_ref '$REF' -> $SHA"
+          else
+            echo "sha=$REF" >> "$GITHUB_OUTPUT"
+            echo "::warning::could not resolve '$REF' through the API; handing it to checkout as-is"
+          fi
+
       - name: Checkout bun
         uses: actions/checkout@v4
         with:
           repository: oven-sh/bun
           path: bun
           fetch-depth: 1
-          ref: ${{ inputs.bun_ref }}
+          ref: ${{ steps.bunref.outputs.sha }}
 
       - name: Record bun revision
         id: bunrev

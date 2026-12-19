@@ -112,7 +112,7 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 | 参数 | 默认 | 说明 |
 |------|------|------|
 | `march` | `x86-64` | `x86-64` = 只有 SSE2（实测在本机不输 `core2`）；`core2` = 额外启用 SSSE3 |
-| `bun_ref` | 空 = 上游 main | **钉住 bun 的 commit/tag/分支。这是目前最大的性能杠杆**，见下节实测 |
+| `bun_ref` | 空 = 上游 main | **钉住 bun 的 commit / tag / 分支，短 SHA 也行（会自动展开）。这是目前最大的性能杠杆**，见下节实测 |
 | `lto` | `off` | `on` = 更小更快，但构建慢很多、更吃内存 |
 | `jobs` | 空 = `nproc` | 并行编译数；内存吃紧时调到 2 |
 | `use_cache` | `true` | 复用 ccache / WebKit / bootstrap-bun 缓存 |
@@ -137,6 +137,10 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 
 所以：**想要快，就钉住一个跑得快的 bun 提交**（用 `bun_ref`），而不是期待 SSSE3 带来提升。
 `march=core2` 仍然保留为可选项——它对 Core 2 语义正确、无副作用，只是实测没赢。
+
+`bun_ref` 的写法：`53b49df83`（短 SHA）、`53b49df8318150f1acc5bbdbe88488d151d937f0`（完整 SHA）、
+`bun-v1.5.0`（tag）、`main`（分支）都可以。`actions/checkout` 不收短 SHA，所以工作流里先用
+GitHub API 把它展开成完整提交再检出；解析不到时才原样传给 checkout。
 
 全程约 **2–4 小时**（首次、`lto=off`）；WebKit 源码编译是耗时大头。命中缓存的重复构建快得多。
 
