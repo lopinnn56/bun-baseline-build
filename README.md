@@ -28,20 +28,22 @@ sse2
 ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcnt、没有 avx
 ```
 
-所以正确的目标不是「v1（纯 SSE2）」，而是 **SSSE3**，即 `-march=core2`：
+按指令集说，可选的目标不是「v1（纯 SSE2）」，而是 **SSSE3**，即 `-march=core2`：
 
 - `core2` 给到 SSSE3（`pshufb` / `palignr` / `pmaddubsw` / `pabs*` / `phadd*`），比 SSE2 多一批字节洗牌与点积指令；
 - 整个 Core 2 家族（Merom/Conroe/Wolfdale/Penryn）都支持 SSSE3，覆盖面不变；
 - 仍然不含 SSE4.1/SSE4.2/AVX，所以 Celeron E3200 能跑。
 
-旧版用 `-march=x86-64`（只有 SSE2），等于把 SSSE3 白扔了。现在默认 `core2`，想要最大兼容可用 `x86-64`。
+但**实测不支持这个方向**：在同一份 bun 提交上只改 `-march`，`core2` 反而更慢
+（最好成绩总耗时 +8.6%，`hash` +88%、`json` +79%、`sha256` +46%、`base64` +35%）。
+所以默认仍是 **`x86-64`**，`core2` 仅作为可选项保留。详见下面「实测」一节。
 
 ---
 
 ## 原理 / 构建管线
 
 1. **降级编译标志**
-   构建前把 `scripts/build/flags.ts` 里的 `-march=nehalem` 全量替换为 `-march=$MARCH`（默认 `core2`）。
+   构建前把 `scripts/build/flags.ts` 里的 `-march=nehalem` 全量替换为 `-march=$MARCH`（默认 `x86-64`）。
    经 Bun 内部的 `computeCpuTargetFlags()`，该标志同时作用于：
    - clang（C / C++ 编译）
    - rustc（自动映射为 `-Ctarget-cpu=<arch>`）
@@ -87,7 +89,7 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 
 | # | 改动 | 为什么 | 预期效果 |
 |---|------|--------|----------|
-| 1 | `-march=x86-64` → **`-march=core2`** | 目标 CPU 有 SSSE3 | 字节洗牌/UTF-8/正则等热点走 `pshufb` 等指令，**构建时间不变** |
+| 1 | `-march` 可配，默认保持 **`x86-64`** | 目标 CPU 有 SSSE3，但实测 `core2` 更慢（见实测节） | 默认值 = 快的那个；想验证可以手动跑 `core2` 对比 |
 | 2 | **ccache 真正接上**（masquerade + 持久化） | 原脚本装了 ccache 却从没被调用，容器 `--rm` 后缓存也没了 | 重复构建命中率高时，WebKit 编译可从数小时降到十几分钟量级（取决于改动量） |
 | 3 | **WebKit 检出缓存**（按 pinned SHA） | 每次跑都 `git fetch` 一个超大仓库 | 省数分钟 |
 | 4 | `-j2` → **`-j$(nproc)`** | 原脚本只用了一半核心 | 4 核 runner 上墙钟时间明显下降（配合 24G swap 抗内存尖峰） |
@@ -111,7 +113,7 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
-| `march` | `x86-64` | `x86-64` = 只有 SSE2（实测在本机不输 `core2`）；`core2` = 额外启用 SSSE3 |
+| `march` | `x86-64` | `x86-64` = 只有 SSE2，实测**比 `core2` 快**；`core2` = 额外启用 SSSE3（实测更慢） |
 | `bun_ref` | 空 = 上游 main | **钉住 bun 的 commit / tag / 分支，短 SHA 也行（会自动展开）。这是目前最大的性能杠杆**，见下节实测 |
 | `lto` | `off` | `on` = 更小更快，但构建慢很多、更吃内存 |
 | `jobs` | 空 = `nproc` | 并行编译数；内存吃紧时调到 2 |
@@ -127,16 +129,32 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 | A | `53b49df83`（12-13） | `x86-64` | 基准 |
 | B | `2af5bdfce`（12-19） | `core2` | **+53%** |
 | C | `d91bc8af3`（12-19） | `x86-64` | **+42%** |
+| D | `53b49df83`（同 A） | `core2` | **+4.1%**（中位数）／**+8.6%**（最好成绩） |
 
 拆开看：
 
 - **C 对 A = +42%** → 几乎全部退化来自**上游 bun 本身**（12-13 → 12-19），与指令集无关。
   连 `sort`（不含 SIMD）都慢了 29%，说明是运行时层面的变化。
-- **B 对 C = +7.6%** → `-march=core2` 相对 `x86-64` 没有收益，落在噪声范围内
-  （`regex`/`sha256` 略好，`hash`/`sort` 略差）。
+- **D 对 A = +4.1%（中位数）／+8.6%（最好成绩）** → 这是**唯一干净的一组**：同一个 bun 提交，
+  只差 `-march`。`core2` 不但没有收益，在几个哈希/序列化热点上明显更慢：
 
-所以：**想要快，就钉住一个跑得快的 bun 提交**（用 `bun_ref`），而不是期待 SSSE3 带来提升。
-`march=core2` 仍然保留为可选项——它对 Core 2 语义正确、无副作用，只是实测没赢。
+  | 指标 | A `x86-64`（最好） | D `core2`（最好） | 变化 |
+  |---|---|---|---|
+  | hash | 1.7 ms | 3.2 ms | **+88%** |
+  | json | 8.6 ms | 15.4 ms | **+79%** |
+  | sha256 | 7.6 ms | 11.1 ms | +46% |
+  | base64 | 7.9 ms | 10.7 ms | +35% |
+  | regex | 5.3 ms | 7.1 ms | +34% |
+  | sort | 193.4 ms | 200.2 ms | +3.5% |
+  | utf8 | 13.9 ms | 11.3 ms | −19% |
+
+**结论：**
+
+1. **想要快，就钉住一个跑得快的 bun 提交**（`bun_ref`）。上游 6 天就让这套负载慢了约 40%，
+   这个杠杆比指令集大一个数量级。
+2. **`-march` 保持 `x86-64`。** 沿用 `-march=x86-64` 的原判断是对的：打开 SSSE3 在这颗
+   Celeron 上没有收益，反而让 `hash`/`json`/`sha256`/`base64` 这些热点变慢——很可能是 SSSE3
+   分支的实现更适合新 CPU 的流水线。`core2` 保留为可选项，但不要默认打开。
 
 `bun_ref` 的写法：`53b49df83`（短 SHA）、`53b49df8318150f1acc5bbdbe88488d151d937f0`（完整 SHA）、
 `bun-v1.5.0`（tag）、`main`（分支）都可以。`actions/checkout` 不收短 SHA，所以工作流里先用
@@ -158,7 +176,7 @@ GitHub API 把它展开成完整提交再检出；解析不到时才原样传给
 
 ## 产物
 
-- Artifact 名：**`bun-<march>-baseline`**（默认 `bun-core2-baseline`）
+- Artifact 名：**`bun-<march>-baseline`**（默认 `bun-x86-64-baseline`）
 - 内含：`bun`（已 strip）+ `SHA256SUMS`
 - 构建目录里的未 strip 版本：`bun/build/release-local/bun`
 - 实测版本：**Bun 1.5.0**
