@@ -9,11 +9,11 @@ on:
         options: [core2, x86-64]
         default: x86-64
       bun_ref:
-        description: "Pin bun to a commit/tag/branch (empty = upstream main). Pinning matters: main regressed ~40% between Dec 13 and Dec 19 on the gateway workload."
+        description: "Pin bun to a commit/tag/branch. Empty = the known-fast commit baked into the workflow; pass 'main' to follow upstream (upstream main regressed ~40% between Dec 13 and Dec 19 on the gateway workload)."
         type: string
         default: ""
       pgo:
-        description: "PGO: two builds (instrumented + profile-use) with a training run in between. Costs ~2x build time."
+        description: "PGO: two builds (instrumented + profile-use) with a training run in between. Costs ~2x build time. See README: the training run needs ci/pgo-flush.c because bun exits through quick_exit()."
         type: choice
         options: ["off", "on"]
         default: "off"
@@ -43,7 +43,11 @@ env:
   PGO: ${{ inputs.pgo || 'off' }}
   JOBS: ${{ inputs.jobs }}
   USE_CACHE: ${{ github.event_name == 'push' && 'true' || inputs.use_cache }}
-  BUN_REF: ${{ inputs.bun_ref }}
+  # Empty input = this commit. Pinning is the single biggest performance lever
+  # measured so far (upstream main regressed ~40% in six days on the gateway
+  # workload), so the default is a known-fast revision instead of "whatever
+  # upstream did last night". Pass bun_ref=main to follow upstream again.
+  BUN_REF: ${{ inputs.bun_ref || '53b49df8318150f1acc5bbdbe88488d151d937f0' }}
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 5G
 
@@ -89,7 +93,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          REF="${{ inputs.bun_ref }}"
+          REF="${BUN_REF:-}"
           if [ -z "$REF" ]; then
             echo "sha=" >> "$GITHUB_OUTPUT"
             echo "no bun_ref given: following upstream's default branch"
@@ -121,7 +125,7 @@ jobs:
           set -euxo pipefail
           REV=$(git rev-parse HEAD)
           echo "rev=$REV" >> "$GITHUB_OUTPUT"
-          echo "bun HEAD=$REV (requested ref='${{ inputs.bun_ref }}')"
+          echo "bun HEAD=$REV (requested ref='${BUN_REF:-}')"
 
       - name: Resolve WebKit commit (bun's pinned SHA)
         id: webkit
@@ -290,6 +294,9 @@ jobs:
             echo "| jobs | \`${JOBS:-nproc}\` |"
             echo "| bun | \`${{ steps.bunrev.outputs.rev }}\` |"
             echo "| webkit | \`${{ steps.webkit.outputs.sha }}\` |"
+            if [ -f pgo/merged.profdata ]; then
+              echo "| pgo profile | $(du -h pgo/merged.profdata | cut -f1), $(ls -1 pgo/*.profraw 2>/dev/null | wc -l) .profraw |"
+            fi
             if [ -f bun/dist/SHA256SUMS ]; then
               echo "| sha256 | \`$(cut -d' ' -f1 bun/dist/SHA256SUMS)\` |"
               echo "| size | $(du -h bun/dist/bun | cut -f1) |"

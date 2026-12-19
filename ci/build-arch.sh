@@ -9,6 +9,8 @@
 #           core2 = SSSE3 (every Core 2 has it; matches Celeron/Pentium Wolfdale,
 #           which Intel shipped WITHOUT SSE4.1). x86-64 = SSE2 only, the old default.
 #   LTO     off (default) | on
+#   PGO     off (default) | on   -- two builds + a training run in between
+#   PGO_ROUNDS  training rounds for PGO (default: 3)
 #   JOBS    make/ninja parallelism (default: nproc)
 #   CCACHE  on (default) | off
 #
@@ -156,8 +158,21 @@ build_bun() { bun scripts/build.ts "$@"; }
 
 if [ "$PGO" = "on" ]; then
   PGO_DIR=/work/pgo
+  PGO_ROUNDS="${PGO_ROUNDS:-3}"
   rm -rf "$PGO_DIR"
   mkdir -p "$PGO_DIR"
+
+  # bun finishes through quick_exit() (see -Wl,--wrap=quick_exit in bun's
+  # flags.ts), and quick_exit runs only the at_quick_exit list — never the
+  # atexit hook compiler-rt writes .profraw from. So an instrumented bun exits
+  # cleanly and leaves the profile directory empty; that is exactly how run
+  # 50561319173 failed. This shim interposes quick_exit/_exit and calls the
+  # (hidden, .symtab-only) __llvm_profile_write_file first.
+  #
+  # Built before the long build so a compiler problem fails in seconds.
+  echo "=== build the profile-flush shim ==="
+  /usr/bin/clang -shared -fPIC -O2 -Wall -o /tmp/pgo-flush.so /work/ci/pgo-flush.c -ldl
+  ls -la /tmp/pgo-flush.so
 
   echo "=== PGO pass 1/2: instrumented build ==="
   build_bun \
@@ -170,15 +185,50 @@ if [ "$PGO" = "on" ]; then
   GEN=build/pgo-gen/bun
   ls -la "$GEN"
 
-  echo "=== PGO training run (instrumented binary writes .profraw) ==="
-  # Instrumented builds are several times slower; the script is deliberately short.
-  LLVM_PROFILE_FILE="$PGO_DIR/%p-%m.profraw" "$GEN" /work/ci/pgo-train.mjs
-  echo "profile files: $(ls -1 "$PGO_DIR"/*.profraw 2>/dev/null | wc -l)"
-  ls -la "$PGO_DIR" | head -5
+  # Fail fast, not 50 minutes of build later at llvm-profdata: did the
+  # instrumentation actually reach the link?
+  echo "=== instrumentation check on pass-1 binary ==="
+  if ! nm -a "$GEN" 2>/dev/null | grep -q '__llvm_profile_write_file'; then
+    echo "ERROR: $GEN carries no __llvm_profile_write_file"
+    echo "       -fprofile-generate never made it into the linked binary."
+    echo "       Check scripts/build/flags.ts for the 'PGO (compile-side)' and"
+    echo "       'PGO (link-side)' entries before blaming this script."
+    exit 1
+  fi
+  echo -n "profile symbols in binary: "; nm -a "$GEN" 2>/dev/null | grep -c '__llvm_profile' || true
+
+  echo "=== PGO training run ($PGO_ROUNDS rounds) ==="
+  # The instrumented binary is several times slower, so the script is short; a
+  # few rounds just make the counts less noisy without costing meaningful time.
+  for round in $(seq 1 "$PGO_ROUNDS"); do
+    echo "--- training round $round/$PGO_ROUNDS ---"
+    LLVM_PROFILE_FILE="$PGO_DIR/%p-%m.profraw" \
+      LD_PRELOAD=/tmp/pgo-flush.so \
+      "$GEN" /work/ci/pgo-train.mjs
+  done
+
+  shopt -s nullglob
+  RAW=("$PGO_DIR"/*.profraw)
+  shopt -u nullglob
+  echo "profile files: ${#RAW[@]}"
+  if [ "${#RAW[@]}" -eq 0 ]; then
+    echo "ERROR: training ran but wrote no .profraw into $PGO_DIR"
+    ls -la "$PGO_DIR"
+    echo "--- one more training run, verbose, to show what the shim saw ---"
+    LLVM_PROFILE_FILE="$PGO_DIR/%p-%m.profraw" LD_PRELOAD=/tmp/pgo-flush.so \
+      PGO_FLUSH_VERBOSE=1 "$GEN" -e '1' || true
+    exit 1
+  fi
+  du -sh "$PGO_DIR"
+  raw_bytes=0
+  for f in "${RAW[@]}"; do raw_bytes=$((raw_bytes + $(stat -c%s "$f"))); done
+  echo "raw profile bytes: $raw_bytes"
 
   echo "=== merge profiles ==="
-  llvm-profdata merge -sparse "$PGO_DIR"/*.profraw -o "$PGO_DIR/merged.profdata"
+  llvm-profdata merge -sparse "${RAW[@]}" -o "$PGO_DIR/merged.profdata"
   ls -lh "$PGO_DIR/merged.profdata"
+  echo "--- merged profile summary ---"
+  llvm-profdata show "$PGO_DIR/merged.profdata" | head -6
 
   echo "=== PGO pass 2/2: profile-use build ==="
   build_bun \
@@ -189,6 +239,16 @@ if [ "$PGO" = "on" ]; then
     --pgo-use="$PGO_DIR/merged.profdata" \
     -j"$JOBS"
   BUILD_DIR=build/pgo-use
+
+  # Evidence that the profile was consumed rather than silently ignored: the
+  # runtime is gone, and the linker keeps the profile's .text.hot sections.
+  echo "=== profile-use evidence ==="
+  if nm -a "$BUILD_DIR/bun" 2>/dev/null | grep -q '__llvm_profile_write_file'; then
+    echo "WARNING: pass-2 binary still carries the profiling runtime"
+  else
+    echo "no profiling runtime in pass-2 binary (expected)"
+  fi
+  echo -n ".text.hot sections in pass-2 binary: "; readelf -SW "$BUILD_DIR/bun" 2>/dev/null | grep -c '\.text\.hot' || true
 else
   build_bun \
     --profile=release-local \
