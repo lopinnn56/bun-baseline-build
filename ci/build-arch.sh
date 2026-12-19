@@ -187,15 +187,24 @@ if [ "$PGO" = "on" ]; then
 
   # Fail fast, not 50 minutes of build later at llvm-profdata: did the
   # instrumentation actually reach the link?
+  #
+  # Dump the symbols to a file first. `nm -a big | grep -q pattern` looks right
+  # and is a trap under `set -o pipefail`: grep exits on the first match, nm dies
+  # of SIGPIPE, and the pipeline reports failure -- so a symbol that *is* present
+  # reads as absent. That false negative failed the first run of this check.
   echo "=== instrumentation check on pass-1 binary ==="
-  if ! nm -a "$GEN" 2>/dev/null | grep -q '__llvm_profile_write_file'; then
+  NM_DUMP=/tmp/pgo-gen.nm
+  nm -a "$GEN" >"$NM_DUMP" 2>/dev/null || true
+  echo "symbols in binary: $(wc -l <"$NM_DUMP")"
+  if ! grep -q '__llvm_profile_write_file' "$NM_DUMP"; then
     echo "ERROR: $GEN carries no __llvm_profile_write_file"
     echo "       -fprofile-generate never made it into the linked binary."
     echo "       Check scripts/build/flags.ts for the 'PGO (compile-side)' and"
     echo "       'PGO (link-side)' entries before blaming this script."
+    echo "       profile-ish symbols seen: $(grep -c 'llvm_profile' "$NM_DUMP" || true)"
     exit 1
   fi
-  echo -n "profile symbols in binary: "; nm -a "$GEN" 2>/dev/null | grep -c '__llvm_profile' || true
+  echo "profile symbols in binary: $(grep -c '__llvm_profile' "$NM_DUMP" || true)"
 
   echo "=== PGO training run ($PGO_ROUNDS rounds) ==="
   # The instrumented binary is several times slower, so the script is short; a
@@ -228,7 +237,7 @@ if [ "$PGO" = "on" ]; then
   llvm-profdata merge -sparse "${RAW[@]}" -o "$PGO_DIR/merged.profdata"
   ls -lh "$PGO_DIR/merged.profdata"
   echo "--- merged profile summary ---"
-  llvm-profdata show "$PGO_DIR/merged.profdata" | head -6
+  llvm-profdata show "$PGO_DIR/merged.profdata" | tee "$PGO_DIR/summary.txt" | head -6
 
   echo "=== PGO pass 2/2: profile-use build ==="
   build_bun \
@@ -243,7 +252,8 @@ if [ "$PGO" = "on" ]; then
   # Evidence that the profile was consumed rather than silently ignored: the
   # runtime is gone, and the linker keeps the profile's .text.hot sections.
   echo "=== profile-use evidence ==="
-  if nm -a "$BUILD_DIR/bun" 2>/dev/null | grep -q '__llvm_profile_write_file'; then
+  nm -a "$BUILD_DIR/bun" >/tmp/pgo-use.nm 2>/dev/null || true
+  if grep -q '__llvm_profile_write_file' /tmp/pgo-use.nm; then
     echo "WARNING: pass-2 binary still carries the profiling runtime"
   else
     echo "no profiling runtime in pass-2 binary (expected)"

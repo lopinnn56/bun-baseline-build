@@ -302,6 +302,15 @@ jobs:
               echo "| size | $(du -h bun/dist/bun | cut -f1) |"
             fi
             echo ""
+            if [ -s pgo/summary.txt ]; then
+              echo "<details><summary>PGO profile</summary>"
+              echo ""
+              echo '```'
+              cat pgo/summary.txt
+              echo '```'
+              echo "</details>"
+              echo ""
+            fi
             echo "Runtime gate: \`qemu -cpu core2duo\` (SSSE3, no SSE4.1/SSE4.2/AVX)."
           } >> "$GITHUB_STEP_SUMMARY"
 
