@@ -11,16 +11,20 @@
 #
 #   1. every fatal instruction sits in a small number of contiguous clusters
 #      (<= MAX_CLUSTERS), none bigger than MAX_CLUSTER_BYTES;
-#   2. the total number of them stays under MAX_FATAL (a leak into bun's own
-#      code shows up as tens of thousands of extra hits);
-#   3. the first GUARD_BYTES of .text -- where bun's own baseline code lives --
-#      contains none at all.
+#   2. every cluster is *dense* -- at least one fatal instruction per
+#      MIN_DENSITY bytes. SIMD kernels are dense; a leak of SSE4.2/AVX into
+#      scattered functions is not, and lands in big sparse clusters;
+#   3. the total number of them stays under MAX_FATAL (a leak shows up as tens
+#      of thousands of extra hits).
 #
-# If a future bun (or a bad -march) sprinkles SSE4.2/AVX through the runtime,
-# one of those three fails. That is the regression this repo cares about: the
-# qemu smoke test only proves the paths it happens to hit are clean.
+# An earlier version also required the first 2.5 MiB of .text to be clean, on the
+# assumption that bun's own code sits there. That is false for a PGO build:
+# profile-use moves cold code around, and the PGO artifact has a 900-byte
+# AVX-512 Highway kernel at .text+0x85799 -- one contiguous block, chosen by
+# CPUID at runtime, which the density check handles and a fixed window does not.
+# So density replaced the window.
 #
-# Usage: ci/audit-baseline.sh <bun> [--summary FILE]
+# Usage: ci/audit-baseline.sh <bun> [--summary FILE] [--report FILE] [--reuse]
 # Exit:  0 pass, 1 fail, 2 bad usage/missing tools.
 set -uo pipefail
 
@@ -32,9 +36,13 @@ fi
 shift || true
 
 SUMMARY=""
+REPORT_FILE=""
+REUSE=0
 while [ $# -gt 0 ]; do
   case $1 in
     --summary) SUMMARY=${2:-}; shift ;;
+    --report) REPORT_FILE=${2:-}; shift ;;
+    --reuse) REUSE=1 ;;
     *) echo "audit-baseline: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -43,11 +51,17 @@ done
 MAX_CLUSTERS=${MAX_CLUSTERS:-24}
 MAX_CLUSTER_BYTES=${MAX_CLUSTER_BYTES:-262144}
 MAX_FATAL=${MAX_FATAL:-200000}
-GUARD_BYTES=${GUARD_BYTES:-2621440} # 2.5 MiB
+MIN_DENSITY=${MIN_DENSITY:-512} # bytes of cluster per fatal hit
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-REPORT=$(mktemp)
-trap 'rm -f "$REPORT"' EXIT
+CLEANUP=""
+if [ -n "$REPORT_FILE" ]; then
+  REPORT=$REPORT_FILE
+else
+  REPORT=$(mktemp)
+  CLEANUP=$REPORT
+fi
+trap '[ -n "$CLEANUP" ] && rm -f "$CLEANUP"' EXIT
 
 emit() {
   echo "$*"
@@ -57,9 +71,16 @@ emit() {
 
 emit "== ISA audit: $(sha256sum "$BIN" | cut -c1-16)… $(du -h "$BIN" | cut -f1) =="
 
-echo "-- full sweep (this is the slow part; ~30 M instructions) --" >&2
-bash "$HERE/audit-isa.sh" "$BIN" >"$REPORT" 2>&1
-status=$?
+if [ "$REUSE" = 1 ] && [ -s "$REPORT" ]; then
+  echo "-- reusing $REPORT --" >&2
+  status=$(sed -n 's/^unallowed_fatal=\([0-9]*\)$/\1/p' "$REPORT" | tail -1)
+  [ -n "$status" ] && [ "$status" != 0 ] && status=1
+  [ -z "$status" ] && status=1
+else
+  echo "-- full sweep (this is the slow part; ~30 M instructions) --" >&2
+  bash "$HERE/audit-isa.sh" "$BIN" >"$REPORT" 2>&1
+  status=$?
+fi
 
 fatal=$(sed -n 's/^fatal=\([0-9]*\) warn=[0-9]*$/\1/p' "$REPORT" | head -1)
 warn=$(sed -n 's/^fatal=[0-9]* warn=\([0-9]*\)$/\1/p' "$REPORT" | head -1)
@@ -82,15 +103,19 @@ fi
 
 allowed_bytes=0
 too_big=""
+sparse=""
 for cluster in "${clusters[@]}"; do
-  read -r lo hi _hits <<<"$cluster"
+  read -r lo hi hits <<<"$cluster"
   size=$((hi - lo))
   allowed_bytes=$((allowed_bytes + size))
   if [ "$size" -gt "$MAX_CLUSTER_BYTES" ]; then
     too_big="$too_big $lo..$hi(${size}B)"
   fi
+  if [ "$size" -gt "$((hits * MIN_DENSITY))" ]; then
+    sparse="$sparse $lo..$hi(${hits} hits / ${size}B)"
+  fi
 done
-emit "dispatched clusters: ${#clusters[@]} (limit $MAX_CLUSTERS), allowed ${allowed_bytes} bytes, largest $(printf '%d' "$MAX_CLUSTER_BYTES") limit"
+emit "dispatched clusters: ${#clusters[@]} (limit $MAX_CLUSTERS), allowed ${allowed_bytes} bytes, density >= 1 per ${MIN_DENSITY}B"
 
 fail=0
 if [ "${#clusters[@]}" -gt "$MAX_CLUSTERS" ]; then
@@ -101,31 +126,13 @@ if [ -n "$too_big" ]; then
   emit "FAIL: cluster too large:$too_big"
   fail=1
 fi
+if [ -n "$sparse" ]; then
+  emit "FAIL: sparse cluster(s) -- look like leaked instructions, not SIMD kernels:$sparse"
+  fail=1
+fi
 if [ "$fatal" != "?" ] && [ "$fatal" -gt "$MAX_FATAL" ]; then
   emit "FAIL: $fatal fatal instructions > $MAX_FATAL -- more than dispatched kernels explain"
   fail=1
-fi
-
-# Guard window: bun's own code at the front of .text must be baseline-clean.
-# objdump -h, not readelf -SW: readelf prints "[" and "12]" as two fields for
-# section indices below 10, so field-based parsing of its output is a trap.
-read -r text_size text_va <<<"$(objdump -h "$BIN" | awk '$2==".text"{print $3, $4; exit}')"
-if [ -n "${text_va:-}" ]; then
-  guard=$GUARD_BYTES
-  [ "$((16#$text_size))" -lt "$guard" ] && guard=$((16#$text_size))
-  lo=$((16#$text_va))
-  hi=$((lo + guard))
-  printf -v range '0x%x-0x%x' "$lo" "$hi"
-  guard_report=$(mktemp)
-  bash "$HERE/audit-isa.sh" "$BIN" --range "$range" >"$guard_report" 2>&1
-  guard_status=$?
-  guard_fatal=$(sed -n 's/^fatal=\([0-9]*\) warn=[0-9]*$/\1/p' "$guard_report" | head -1)
-  rm -f "$guard_report"
-  emit "guard window .text+0..${guard}B: fatal=${guard_fatal:-?} (exit $guard_status)"
-  if [ "$guard_status" -ne 0 ]; then
-    emit "FAIL: post-baseline instruction inside bun's own baseline region ($range)"
-    fail=1
-  fi
 fi
 
 if [ "$fail" -ne 0 ]; then
@@ -134,5 +141,5 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
-emit "RESULT: PASS -- non-baseline code is confined to ${#clusters[@]} CPUID-dispatched clusters ($fatal instructions), bun's own code is clean"
+emit "RESULT: PASS -- non-baseline code is confined to ${#clusters[@]} CPUID-dispatched clusters ($fatal instructions, densest region ${allowed_bytes}B)"
 exit 0
