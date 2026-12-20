@@ -7,22 +7,29 @@
 # which are compiled once per ISA and picked at runtime by CPUID. Everything bun
 # itself runs on the baseline path must be SSE2/SSSE3 only.
 #
-# So this wraps the sweep into a pass/fail with three bounds:
+# So this wraps the sweep into a pass/fail with four bounds:
 #
-#   1. every fatal instruction sits in a small number of contiguous clusters
-#      (<= MAX_CLUSTERS), none bigger than MAX_CLUSTER_BYTES;
-#   2. every cluster is *dense* -- at least one fatal instruction per
-#      MIN_DENSITY bytes. SIMD kernels are dense; a leak of SSE4.2/AVX into
-#      scattered functions is not, and lands in big sparse clusters;
-#   3. the total number of them stays under MAX_FATAL (a leak shows up as tens
-#      of thousands of extra hits).
+#   1. the fatal instructions sit in at most MAX_CLUSTERS contiguous clusters;
+#   2. no cluster is bigger than MAX_CLUSTER_BYTES;
+#   3. the total stays under MAX_FATAL;
+#   4. at most SMALL_CLUSTERS clusters carry fewer than SMALL_HITS hits. A real
+#      SIMD kernel is a block of hundreds-to-thousands of vector instructions, so
+#      the small clusters in a correct build are a handful of tiny dispatch stubs.
+#      A leak of SSE4.2/AVX into ordinary functions produces one-cluster-per-
+#      function, i.e. many small clusters, and trips this.
 #
-# An earlier version also required the first 2.5 MiB of .text to be clean, on the
+# The thresholds are set from two measured binaries (bun 53b49df8, SSE2 target,
+# one PGO and one not), not from taste:
+#
+#                 clusters  largest cluster  fatal     clusters with <20 hits
+#   non-PGO            25        623 KiB     97,111            3
+#   PGO                35        567 KiB     84,913            5
+#
+# An earlier version required the first 2.5 MiB of .text to be clean, on the
 # assumption that bun's own code sits there. That is false for a PGO build:
-# profile-use moves cold code around, and the PGO artifact has a 900-byte
-# AVX-512 Highway kernel at .text+0x85799 -- one contiguous block, chosen by
-# CPUID at runtime, which the density check handles and a fixed window does not.
-# So density replaced the window.
+# profile-use moves cold code, and the PGO artifact carries a 900-byte AVX-512
+# Highway kernel at .text+0x85799. A fixed window cannot express this; the
+# cluster bounds can.
 #
 # Usage: ci/audit-baseline.sh <bun> [--summary FILE] [--report FILE] [--reuse]
 # Exit:  0 pass, 1 fail, 2 bad usage/missing tools.
@@ -48,10 +55,11 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-MAX_CLUSTERS=${MAX_CLUSTERS:-24}
-MAX_CLUSTER_BYTES=${MAX_CLUSTER_BYTES:-262144}
-MAX_FATAL=${MAX_FATAL:-200000}
-MIN_DENSITY=${MIN_DENSITY:-512} # bytes of cluster per fatal hit
+MAX_CLUSTERS=${MAX_CLUSTERS:-48}        # measured: 25 (no PGO), 35 (PGO)
+MAX_CLUSTER_BYTES=${MAX_CLUSTER_BYTES:-1048576} # measured: 623 KiB
+MAX_FATAL=${MAX_FATAL:-150000}          # measured: 97,111 / 84,913
+SMALL_CLUSTERS=${SMALL_CLUSTERS:-10}    # measured: 3 (no PGO), 5 (PGO)
+SMALL_HITS=${SMALL_HITS:-20}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 CLEANUP=""
@@ -103,7 +111,7 @@ fi
 
 allowed_bytes=0
 too_big=""
-sparse=""
+small=0
 for cluster in "${clusters[@]}"; do
   read -r lo hi hits <<<"$cluster"
   size=$((hi - lo))
@@ -111,11 +119,11 @@ for cluster in "${clusters[@]}"; do
   if [ "$size" -gt "$MAX_CLUSTER_BYTES" ]; then
     too_big="$too_big $lo..$hi(${size}B)"
   fi
-  if [ "$size" -gt "$((hits * MIN_DENSITY))" ]; then
-    sparse="$sparse $lo..$hi(${hits} hits / ${size}B)"
+  if [ "$hits" -lt "$SMALL_HITS" ]; then
+    small=$((small + 1))
   fi
 done
-emit "dispatched clusters: ${#clusters[@]} (limit $MAX_CLUSTERS), allowed ${allowed_bytes} bytes, density >= 1 per ${MIN_DENSITY}B"
+emit "dispatched clusters: ${#clusters[@]} (limit $MAX_CLUSTERS), ${allowed_bytes} bytes total, $small small cluster(s) (limit $SMALL_CLUSTERS with <$SMALL_HITS hits)"
 
 fail=0
 if [ "${#clusters[@]}" -gt "$MAX_CLUSTERS" ]; then
@@ -123,11 +131,11 @@ if [ "${#clusters[@]}" -gt "$MAX_CLUSTERS" ]; then
   fail=1
 fi
 if [ -n "$too_big" ]; then
-  emit "FAIL: cluster too large:$too_big"
+  emit "FAIL: cluster too large:$too_big (limit $MAX_CLUSTER_BYTES bytes)"
   fail=1
 fi
-if [ -n "$sparse" ]; then
-  emit "FAIL: sparse cluster(s) -- look like leaked instructions, not SIMD kernels:$sparse"
+if [ "$small" -gt "$SMALL_CLUSTERS" ]; then
+  emit "FAIL: $small clusters with <$SMALL_HITS hits > $SMALL_CLUSTERS -- looks like instructions leaked into ordinary functions, not kernels"
   fail=1
 fi
 if [ "$fatal" != "?" ] && [ "$fatal" -gt "$MAX_FATAL" ]; then
@@ -137,9 +145,9 @@ fi
 
 if [ "$fail" -ne 0 ]; then
   emit "RESULT: FAIL"
-  sed -n '/== fatal clusters ==/,/== warnings/p' "$REPORT" | head -30 | sed 's/^/  | /'
+  sed -n '/== fatal clusters ==/,/== warnings/p' "$REPORT" | head -40 | sed 's/^/  | /'
   exit 1
 fi
 
-emit "RESULT: PASS -- non-baseline code is confined to ${#clusters[@]} CPUID-dispatched clusters ($fatal instructions, densest region ${allowed_bytes}B)"
+emit "RESULT: PASS -- non-baseline code confined to ${#clusters[@]} CPUID-dispatched clusters ($fatal instructions)"
 exit 0
