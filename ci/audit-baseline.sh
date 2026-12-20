@@ -107,7 +107,9 @@ if [ "$fatal" != "?" ] && [ "$fatal" -gt "$MAX_FATAL" ]; then
 fi
 
 # Guard window: bun's own code at the front of .text must be baseline-clean.
-read -r text_va text_size <<<"$(readelf -SW "$BIN" | awk '$2==".text"{print $4, $6; exit}')"
+# objdump -h, not readelf -SW: readelf prints "[" and "12]" as two fields for
+# section indices below 10, so field-based parsing of its output is a trap.
+read -r text_size text_va <<<"$(objdump -h "$BIN" | awk '$2==".text"{print $3, $4; exit}')"
 if [ -n "${text_va:-}" ]; then
   guard=$GUARD_BYTES
   [ "$((16#$text_size))" -lt "$guard" ] && guard=$((16#$text_size))
