@@ -11,6 +11,7 @@
 #   LTO     off (default) | on
 #   PGO     off (default) | on   -- two builds + a training run in between
 #   PGO_ROUNDS  training rounds for PGO (default: 3)
+#   AUDIT   on (default) | off   -- full-sweep ISA audit of the artifact
 #   JOBS    make/ninja parallelism (default: nproc)
 #   CCACHE  on (default) | off
 #
@@ -24,6 +25,7 @@ JOBS="${JOBS:-$(nproc)}"
 CCACHE="${CCACHE:-on}"
 CCACHE_DIR="${CCACHE_DIR:-/work/.ccache}"
 CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-5G}"
+AUDIT="${AUDIT:-on}"
 
 # QEMU CPU model used as the correctness gate. Must reject everything above SSSE3:
 #   core2duo / Conroe-v1 -> SSSE3, no SSE4.1  (matches Celeron E3200)
@@ -297,20 +299,8 @@ ls -la "$BUILD_DIR/bun"
 file "$BUILD_DIR/bun" || true
 
 # ─────────────────────────────────────────────────────────────────────────────
-# VERIFY: static scan (informational) + QEMU runtime gate (hard, fails the build)
+# VERIFY: QEMU runtime gate (hard, fails the build)
 # ─────────────────────────────────────────────────────────────────────────────
-echo "=== static scan (informational, sampled .text window) ==="
-BUN="$BUILD_DIR/bun"
-# Full disassembly of a ~140 MB binary costs minutes; a window is enough for flavour.
-read -r TEXT_VADDR TEXT_SIZE <<<"$(readelf -SW "$BUN" 2>/dev/null | awk '$2==".text"{print "0x"$4, "0x"$6; exit}')"
-if [ -n "${TEXT_VADDR:-}" ]; then
-  START=$((TEXT_VADDR)); TEXT_SIZE=$((TEXT_SIZE)); WINDOW=$((0x800000))
-  [ "$TEXT_SIZE" -lt "$WINDOW" ] && WINDOW=$TEXT_SIZE
-  END=$((START + WINDOW))
-  echo -n "SSE4.2 mnemonics: "; objdump -d -j .text --start-address="$START" --stop-address="$END" "$BUN" 2>/dev/null | grep -cE '\b(popcnt|pcmpistri|pcmpestri|pcmpgtq|crc32|ptest)\b' || true
-  echo -n "AVX mnemonics:    "; objdump -d -j .text --start-address="$START" --stop-address="$END" "$BUN" 2>/dev/null | grep -cE '\bv[a-z0-9]+\s+%[yz]mm' || true
-fi
-
 if [ -n "$QEMU_BIN" ]; then
   echo "=== runtime gate under qemu -cpu $QEMU_CPU (no SSE4.1, no SSE4.2, no AVX) ==="
   # Run inside this container so qemu finds Arch's glibc -- the ABI the binary was
@@ -331,7 +321,7 @@ if [ -n "$QEMU_BIN" ]; then
   '
   echo "RUNTIME GATE PASSED: runs with SSSE3 only"
 else
-  echo "WARN: qemu not available, runtime gate skipped (static scan only)"
+  echo "WARN: qemu not available; runtime gate skipped (the ISA audit still runs)"
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -348,6 +338,28 @@ after=$(stat -c%s dist/bun)
 echo "size: $before -> $after bytes (stripped $(printf '%s' $((before-after))) bytes)"
 file dist/bun
 (cd dist && sha256sum bun > SHA256SUMS && cat SHA256SUMS)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ISA AUDIT: full sweep of every executable section (hard gate)
+# ─────────────────────────────────────────────────────────────────────────────
+# The sampled 8 MiB window this replaced could only ever be informational: ~90%
+# of .text was never looked at. The full sweep costs 10-20 minutes and answers
+# the question this repo exists for -- does anything outside the CPUID-dispatched
+# Highway SIMD kernels need an instruction the target CPU does not have?
+if [ "$AUDIT" = "on" ] && [ -x /work/ci/audit-baseline.sh ]; then
+  echo "=== ISA audit (full sweep of every executable section) ==="
+  if bash /work/ci/audit-baseline.sh dist/bun --summary /work/isa-audit.txt; then
+    echo "ISA AUDIT PASSED"
+  else
+    echo "ERROR: ISA audit failed -- this binary would #UD on the target CPU"
+    cat /work/isa-audit.txt 2>/dev/null || true
+    exit 1
+  fi
+elif [ "$AUDIT" = "off" ]; then
+  echo "WARN: ISA audit skipped (AUDIT=off)"
+else
+  echo "WARN: ci/audit-baseline.sh is missing; ISA audit skipped"
+fi
 
 if [ "$CCACHE" = "on" ]; then
   echo "=== ccache stats ==="

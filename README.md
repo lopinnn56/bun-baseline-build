@@ -69,10 +69,24 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
    - 编译 `-static-libstdc++` 小程序，用 `objdump` 断言 **AVX 指令数 = 0**
    - 断言 `flags.ts` 里确实出现了本次的 `-march=$MARCH`（防止 patch 步骤静默失效）
 
-5. **运行时门禁（硬性，失败即断构建）**
-   静态扫描只能看个大概：二进制里必然出现大量 AVX / SSE4.2 助记符，它们来自 [Highway](https://github.com/google/highway) 等库的**运行时 CPUID 分发**路径，在 Core 2 上根本不会被选中。
+5. **门禁（两道，硬性，失败即断构建）**
 
-   所以真正的判据是**跑起来**：在同一个 Arch 容器内用 qemu 模拟目标 CPU 执行 `--version` 和一段 JS 冒烟测试（UTF-8 / 正则 / JSON / hash / SHA-256 / base64）。**跑通才算通过。**
+   **第一道：全量指令集审计**（`ci/audit-isa.sh` + `ci/audit-baseline.sh`）。
+   以前只扫 `.text` 前 8 MB 并打印计数（信息性、不拦），等于漏掉 ~90% 的代码。
+   现在对**每个可执行段**做全量线性扫描（141 MB 的 bun 约 3079 万条指令），命中就带地址打出来。
+   产物里**确实存在**在 E3200 上会 `#UD` 的指令（实测一份产物 97,321 条：AVX2 76,826、AVX-512 17,355、
+   SSE4.1+ 3,138、AVX 2），但它们**不是散落的**——全部集中在约 15 个
+   `src/jsc/bindings/highway_*.cpp` 的多目标 SIMD 内核块里，运行期由 `hwy::SupportedTargets()`
+   按 CPUID 选择，Core 2 上根本不会跳进去。bun 自己的基线代码（`.text` 前段）零命中。
+   所以门禁的判据是「**除了这些 CPUID 分发块，别的地方不许有**」：
+   - 致命命中必须落在 ≤24 个连续簇里，单簇 ≤256 KiB；
+   - 总数 ≤200,000（漏进 bun 自身代码会多出几万条）；
+   - `.text` 前 2.5 MiB（bun 自己的基线代码）必须**零命中**。
+
+   三条任一不满足就红。这比「qemu 冒烟跑过」强：冒烟只覆盖它恰好走到的路径。
+
+   **第二道：运行时门禁**。在同一个 Arch 容器内用 qemu 模拟目标 CPU 执行 `--version`
+   和一段 JS 冒烟测试（UTF-8 / 正则 / JSON / hash / SHA-256 / base64）。**跑通才算通过。**
 
    > ⚠ CPU 模型必须是 `core2duo`（等价 `Conroe-v1`），**不要用 `Penryn`**：qemu 的 `Penryn` 模型包含 SSE4.1，比真实的 Celeron E3200 宽松，会放过「偷偷用了 SSE4.1」的构建。实测 `core2duo` 对 `pcmpeqq`(SSE4.1) 和 `popcnt`(SSE4.2) 都会 SIGILL，`Penryn` 则放行 `pcmpeqq`。
 
@@ -306,13 +320,27 @@ GitHub API 把它展开成完整提交再检出；解析不到时才原样传给
 ## 产物
 
 - Artifact 名：**`bun-<march>-baseline`**（默认 `bun-x86-64-baseline`）
-- 内含：`bun`（已 strip）+ `SHA256SUMS`
+- 内含：`bun`（已 strip）+ `SHA256SUMS`（ISA 审计报告在 job summary 里，`/work/isa-audit.txt`）
 - 构建目录里的未 strip 版本：`bun/build/release-local/bun`
 - 实测版本：**Bun 1.5.0**
 
 ---
 
 ## 验证与使用
+
+### 指令集审计（在真机上跑一遍最踏实）
+
+```bash
+# 全量静态扫描；命中会给地址和反汇编。--dynamic 再叠 qemu core2duo 的运行时语料
+./ci/audit-isa.sh ./bun --dynamic
+
+# CI 用的门禁语义：只允许 CPUID 分发块，别的地方不许有
+./ci/audit-baseline.sh ./bun
+```
+
+门禁的三个界（簇数 / 单簇大小 / 总和 + `.text` 前 2.5 MiB 干净）见「原理 / 构建管线」第 5 条。
+真机上有 CPUID 分发的代码不会被执行，所以「有命中」不等于「会崩」；但**bun 自己的代码**里
+出现 SSE4.2/AVX 就是真 bug。
 
 ### 本地验收（推荐先跑这个，比等 CI 快）
 
@@ -446,6 +474,8 @@ exec "$HOME/.local/share/magpie-native/bun" "$@"
 ├── ci/build-arch.sh                            # 容器内：装依赖 + ccache + 预检 + 编译（含 PGO 两轮）+ 门禁 + 打包
 ├── ci/pgo-flush.c                              # LD_PRELOAD：bun 用 quick_exit 退出，靠它把 .profraw 刷出来
 ├── ci/pgo-train.mjs                            # PGO 训练负载（贴近网关的真实路径）
+├── ci/audit-isa.sh                             # 全量指令集审计（扫描每个可执行段，命名命中地址）
+├── ci/audit-baseline.sh                        # 审计的 CI 门禁：只放行 CPUID 分发块，其余不许有
 ├── ci/bench.mjs                                # 可复现基准（单二进制）
 ├── ci/bench-ab.mjs                             # 可复现基准（两个二进制交叉跑 A/B）
 ├── ci/verify-baseline.sh                       # 可本地跑的验收（qemu -cpu core2duo 实跑）

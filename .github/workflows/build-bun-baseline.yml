@@ -266,20 +266,6 @@ jobs:
             -v "${{ github.workspace }}:/work" \
             archlinux:latest /bin/bash /work/ci/build-arch.sh
 
-      - name: Static scan for post-baseline opcodes (informational, sampled)
-        if: always()
-        continue-on-error: true
-        run: |
-          BUN=bun/build/release-local/bun
-          [ -f "$BUN" ] || exit 0
-          read -r V S <<<"$(readelf -SW "$BUN" | awk '$2==".text"{print "0x"$4, "0x"$6; exit}')"
-          [ -n "${V:-}" ] || exit 0
-          START=$((V)); S=$((S)); WINDOW=$((0x800000)); [ "$S" -lt "$WINDOW" ] && WINDOW=$S
-          END=$((START+WINDOW))
-          echo "== .text window $START..$END of $S bytes =="
-          echo -n "SSE4.2 mnemonics: "; objdump -d -j .text --start-address="$START" --stop-address="$END" "$BUN" | grep -cE '\b(popcnt|pcmpistri|pcmpestri|pcmpgtq|crc32|ptest)\b' || true
-          echo -n "AVX mnemonics:    "; objdump -d -j .text --start-address="$START" --stop-address="$END" "$BUN" | grep -cE '\bv[a-z0-9]+\s+%[yz]mm' || true
-
       - name: Summary
         if: always()
         run: |
@@ -302,6 +288,15 @@ jobs:
               echo "| size | $(du -h bun/dist/bun | cut -f1) |"
             fi
             echo ""
+            if [ -s isa-audit.txt ]; then
+              echo "<details><summary>ISA audit (full .text sweep)</summary>"
+              echo ""
+              echo '```'
+              cat isa-audit.txt
+              echo '```'
+              echo "</details>"
+              echo ""
+            fi
             if [ -s pgo/summary.txt ]; then
               echo "<details><summary>PGO profile</summary>"
               echo ""
