@@ -113,7 +113,7 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 | 8 | `strip` + `SHA256SUMS` + `dist/` | 部署要校验 | 产物干净、可验签 |
 | 9 | 固定 `ubuntu-24.04` | `ubuntu-latest` 会漂移 | 可复现 |
 | 10 | 参数化 `march/lto/pgo/jobs/use_cache` | 一个工作流覆盖多场景 | 不用改文件 |
-| 11 | **PGO**（`--pgo-generate` / `--pgo-use`） | LLVM 按真实负载优化热点 | 典型 JS 引擎收益 5–20%，代价是两轮构建；需要 `ci/pgo-flush.c`（见上节，bun 用 `quick_exit` 退出） |
+| 11 | **PGO**（`--pgo-generate` / `--pgo-use`） | LLVM 按真实负载优化热点 | **实测合计 CPU −9.5%**（http −29%、regex −17%、jit −18%、json −14%、base64 −12%），`fileio` 反而 +26%；代价是两轮构建。需要 `ci/pgo-flush.c`（见上节，bun 用 `quick_exit` 退出） |
 | 12 | **可复现基准**（`ci/bench.mjs`、`ci/bench-ab.mjs`） | 之前的性能数字是手敲的，别人无法复现，也无法判断改动有没有用 | 固定负载 + 交叉 A/B + **CPU 时间**（墙钟在负载 5–6 的 2 核桌面机上能自己骗自己 ±13%） |
 
 关于**体积**：当前产物约 141 MB（`.text` 约 117.6 MB）。有一个**流传下来的错误说法**要纠正：
@@ -137,7 +137,7 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 |------|------|------|
 | `march` | `x86-64` | `x86-64` = 只有 SSE2，实测**比 `core2` 快**；`core2` = 额外启用 SSSE3（实测更慢） |
 | `bun_ref` | 空 = 钉住的快版本 `53b49df8318150f1acc5bbdbe88488d151d937f0` | **钉住 bun 的 commit / tag / 分支，短 SHA 也行（会自动展开）。这是目前最大的性能杠杆**，见下节实测。想跟随上游就显式填 `main` |
-| `pgo` | `off` | `on` = **两轮构建**（插桩 → 跑训练 → 按 profile 重建）。运行时有提升，代价是构建时间翻倍 |
+| `pgo` | `off` | `on` = **两轮构建**（插桩 → 跑训练 → 按 profile 重建）。实测合计 CPU **−9.5%**（http −29%、regex −17%、json −14%），代价是构建时间翻倍（55 → 100 分钟）。**要最快的产物就开它**，见「实测：PGO」 |
 | `lto` | `off` | `on` = ThinLTO。实测构建 55 → 62 分钟（远没撞 350 分钟上限），但**性能是噪声级差异（−2.2% CPU）**、体积 +2.3%，所以默认关掉；见「实测：ThinLTO」 |
 | `jobs` | 空 = `nproc` | 并行编译数；内存吃紧时调到 2 |
 | `use_cache` | `true` | 复用 ccache / WebKit / bootstrap-bun 缓存 |
@@ -158,7 +158,8 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 - 构建时间大约翻倍（两轮完整编译），插桩版二进制本身也慢几倍——训练脚本因此做得很短。
 - 训练负载决定了优化方向：**练什么就优化什么**。要服务于网关，就保持脚本贴近网关的真实请求；
   如果你的用法完全不同，改 `ci/pgo-train.mjs` 再跑。
-- 产物名会变成 `bun-<march>-pgo-baseline`，方便和普通构建区分。
+- 产物名会变成 `bun-<march>-pgo-baseline`（带 LTO 时是 `bun-<march>-lto-pgo-baseline`），方便区分。
+- **这就是推荐产物**：`pgo=on` + `lto=off` + 钉住 `bun_ref`。实测数字见「实测：PGO」。
 - PGO 不改变指令集要求，仍然受 `march` 约束，`qemu -cpu core2duo` 门禁照跑。
 - 训练跑 3 轮（`PGO_ROUNDS` 可调），只是让计数不那么抖，几乎不花时间。
 
@@ -220,6 +221,43 @@ taskset -c 0 bun ci/bench-ab.mjs --a=./bun-baseline --b=./bun-pgo --runs=3 --rou
 它会交替调用两个二进制，把所有样本汇总后给出 median 和 min 两列的差异。
 **在这台机器上看 min 列**：median 会被桌面上别的东西（浏览器 WebKitWebProcess、编辑器、
 agent 自己）污染，min 不会。一个 phase 的 median 与 min 相差很大，说明这轮测的时候机器很忙。
+
+### 实测：PGO（同一提交、同一 `-march`、同一 WebKit，只有 PGO 开关不同）
+
+run [50579563903](https://github.com/lopinnn56/bun-baseline-build/actions/runs/50579563903)：
+bun `53b49df83`、`-march=x86-64`、`lto=off`、`pgo=on`，构建 100 分钟（两轮编译）。
+训练产出 3 份 `.profraw`（共 167.5 MB），合并成 4.6 MB `merged.profdata`，
+其中 **12,948 个函数**带计数、单函数最大计数 316 万。第二轮二进制里
+`__llvm_prf_*` 段全部消失、`.text.hot` 出现 —— profile 确实被用上了。
+
+本机 Celeron E3200、`taskset -c 0`、`ci/bench-ab.mjs --runs=8 --rounds=16`（每 phase 128 个样本）：
+
+| phase | 基线 CPU | PGO CPU | 变化 |
+|---|---|---|---|
+| http | 26.9 ms | 19.1 ms | **−29.2%** |
+| regex | 11.0 | 9.11 | **−17.3%** |
+| jit | 121 | 99.9 | **−17.5%** |
+| json | 23.0 | 19.8 | **−13.9%** |
+| base64 | 9.33 | 8.25 | **−11.6%** |
+| hash | 24.0 | 22.0 | −8.4% |
+| sort | 17.7 | 17.1 | −3.2% |
+| sha256 | 15.4 | 14.9 | −3.1% |
+| utf8 | 15.8 | 16.1 | +1.6%（噪声内） |
+| fileio | 22.5 | 28.3 | **+25.7%（变慢）** |
+| **合计（不含启动）** | **284 ms** | **257 ms** | **−9.5%** |
+
+墙钟同向：608 ms → 478 ms（−21.4%，但墙钟在这台机器上会自己抖 ±13%，只看方向）。
+
+**结论：**
+
+1. **默认推荐 `pgo=on` + `lto=off` + 钉住 `bun_ref`**。合计 CPU −9.5%，
+   网关最吃重的 `http` / `json` / `regex` / `base64` 全部两位数变快。
+2. `fileio` 变慢 26%，两次独立测量一致，不是噪声。训练脚本里的文件 IO 太轻，
+   profile 没把它当热路径；如果用途偏文件密集，先加厚 `ci/pgo-train.mjs` 的 IO 段再训。
+3. PGO 与 LTO 不叠加：`pgo=on lto=on` 相对 `pgo=on lto=off` 是 **+0.6% CPU**（噪声内），
+   所以别为了 LTO 多花 7 分钟构建和 2.3% 体积（见上一节）。
+4. 训练成本很低：插桩二进制跑 3 轮各 ~50 ms，真正的代价是第二轮完整编译。
+5. PGO 不改变指令集要求：产物照样过全量 ISA 审计和 `qemu -cpu core2duo` 门禁。
 
 ### 实测：ThinLTO（同一提交、同一 `-march`，只有 lto 不同）
 
@@ -319,9 +357,12 @@ GitHub API 把它展开成完整提交再检出；解析不到时才原样传给
 
 ## 产物
 
-- Artifact 名：**`bun-<march>-baseline`**（默认 `bun-x86-64-baseline`）
+- Artifact 名：**`bun-<march>[-lto][-pgo]-baseline`**
+  - 最快产物：**`bun-x86-64-pgo-baseline`**（`pgo=on`、`lto=off`、钉住 `bun_ref`）
+  - 快速验证用：`bun-x86-64-baseline`（`pgo=off`）
 - 内含：`bun`（已 strip）+ `SHA256SUMS`（ISA 审计报告在 job summary 里，`/work/isa-audit.txt`）
-- 构建目录里的未 strip 版本：`bun/build/release-local/bun`
+- 构建目录里的未 strip 版本：`bun/build/release-local/bun`（PGO 时是 `bun/build/pgo-use/bun`；
+  训练用的是**未 strip** 的 `build/pgo-gen/bun-profile`，原因见 PGO 一节）
 - 实测版本：**Bun 1.5.0**
 
 ---
