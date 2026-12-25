@@ -230,13 +230,41 @@ if [ "$PGO" = "on" ]; then
   fi
 
   echo "=== PGO training run ($PGO_ROUNDS rounds) ==="
-  # The instrumented binary is several times slower, so the script is short; a
-  # few rounds just make the counts less noisy without costing meaningful time.
+  # Train under the TARGET CPU model, not the runner's CPU.
+  #
+  # The GitHub runner has SSE4.2/AVX2, so simdutf's runtime dispatch selects a
+  # vector kernel during training. The scalar fallback implementation -- the
+  # only one a Core 2 (or any pre-Nehalem x86-64) ever executes -- gets zero
+  # profile counts, and clang's -fprofile-use then compiles it as cold code:
+  # optimized for size, so its loops are NOT auto-vectorized. Measured on run
+  # 51789893073's binary: fallback::utf8_length_from_utf16le was a plain
+  # 21-instruction-per-code-unit scalar loop instead of the SSE2-vectorized
+  # loop a normal -O3 build gets, and it took 62% of writeFileSync's user time
+  # -> fileio +23.5% vs the non-PGO build.
+  #
+  # Running the training under `qemu -cpu $QEMU_CPU` (the same model as the
+  # runtime gate) makes the profile describe the code the target CPU actually
+  # dispatches to. The script does the same JS work either way, so the counts
+  # are the same; only the CPU-dispatched kernels change.
+  TRAIN_PREFIX=()
+  TRAIN_DESC="native (host CPU)"
+  if [ -n "$QEMU_BIN" ]; then
+    TRAIN_PREFIX=("$QEMU_BIN" -cpu "$QEMU_CPU")
+    TRAIN_DESC="qemu -cpu $QEMU_CPU"
+    echo "training under ${TRAIN_PREFIX[*]} so the profile matches the target CPU"
+  else
+    echo "WARN: qemu not available; training on the host CPU -- CPU-dispatched scalar fallbacks may stay cold"
+  fi
+  echo "$TRAIN_DESC" > "$PGO_DIR/training.txt"
+
+  # The instrumented binary is several times slower (and qemu adds emulation
+  # overhead), so the script is short; a few rounds just make the counts less
+  # noisy without costing meaningful time next to the two full builds.
   for round in $(seq 1 "$PGO_ROUNDS"); do
-    echo "--- training round $round/$PGO_ROUNDS ---"
+    echo "--- training round $round/$PGO_ROUNDS ($TRAIN_DESC) ---"
     LLVM_PROFILE_FILE="$PGO_DIR/%p-%m.profraw" \
       LD_PRELOAD=/tmp/pgo-flush.so \
-      "$GEN" /work/ci/pgo-train.mjs
+      "${TRAIN_PREFIX[@]}" "$GEN" /work/ci/pgo-train.mjs
   done
 
   shopt -s nullglob
@@ -248,7 +276,7 @@ if [ "$PGO" = "on" ]; then
     ls -la "$PGO_DIR"
     echo "--- one more training run, verbose, to show what the shim saw ---"
     LLVM_PROFILE_FILE="$PGO_DIR/%p-%m.profraw" LD_PRELOAD=/tmp/pgo-flush.so \
-      PGO_FLUSH_VERBOSE=1 "$GEN" -e '1' || true
+      PGO_FLUSH_VERBOSE=1 "${TRAIN_PREFIX[@]}" "$GEN" -e '1' || true
     exit 1
   fi
   du -sh "$PGO_DIR"
@@ -261,6 +289,22 @@ if [ "$PGO" = "on" ]; then
   ls -lh "$PGO_DIR/merged.profdata"
   echo "--- merged profile summary ---"
   llvm-profdata show "$PGO_DIR/merged.profdata" | tee "$PGO_DIR/summary.txt" | head -6
+
+  # Sparse profiles drop zero-count functions, so the presence of simdutf's
+  # fallback kernel is proof that the profile was collected on the target CPU's
+  # dispatch path. Trained on an AVX2/SSE4.2 host this function is absent and
+  # gets compiled cold -- the fileio regression this gate exists to catch.
+  echo "--- target-CPU dispatch coverage in profile ---"
+  llvm-profdata show --all-functions "$PGO_DIR/merged.profdata" > "$PGO_DIR/functions.txt"
+  if grep -q 'simdutf8fallback.*utf8_length_from_utf16le' "$PGO_DIR/functions.txt"; then
+    grep 'simdutf8fallback.*utf8_length_from_utf16le' "$PGO_DIR/functions.txt" | tee "$PGO_DIR/fallback-coverage.txt"
+  elif [ -n "$QEMU_BIN" ]; then
+    echo "ERROR: the profile has no simdutf fallback::utf8_length_from_utf16le even though training ran under qemu"
+    echo "       the target CPU would run an unprofiled, size-optimized scalar loop"
+    exit 1
+  else
+    echo "WARN: the profile has no simdutf fallback kernel (training ran on the host CPU)"
+  fi
 
   echo "=== PGO pass 2/2: profile-use build ==="
   build_bun \
