@@ -301,6 +301,9 @@ file "$BUILD_DIR/bun" || true
 # ─────────────────────────────────────────────────────────────────────────────
 # VERIFY: QEMU runtime gate (hard, fails the build)
 # ─────────────────────────────────────────────────────────────────────────────
+# The static scan that used to define BUN here is gone (ci/audit-isa.sh replaced
+# it), but the gate below still runs the binary itself.
+BUN="$BUILD_DIR/bun"
 if [ -n "$QEMU_BIN" ]; then
   echo "=== runtime gate under qemu -cpu $QEMU_CPU (no SSE4.1, no SSE4.2, no AVX) ==="
   # Run inside this container so qemu finds Arch's glibc -- the ABI the binary was
