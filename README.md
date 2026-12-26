@@ -124,10 +124,12 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 | 8 | `strip` + `SHA256SUMS` + `dist/` | 部署要校验 | 产物干净、可验签 |
 | 9 | 固定 `ubuntu-24.04` | `ubuntu-latest` 会漂移 | 可复现 |
 | 10 | 参数化 `march/lto/pgo/jobs/use_cache` | 一个工作流覆盖多场景 | 不用改文件 |
-| 11 | **PGO**（`--pgo-generate` / `--pgo-use`） | LLVM 按真实负载优化热点 | **实测合计 CPU −9.5%**（http −29%、regex −17%、jit −18%、json −14%、base64 −12%），`fileio` 反而 +26%；代价是两轮构建。需要 `ci/pgo-flush.c`（见上节，bun 用 `quick_exit` 退出） |
+| 11 | **PGO**（`--pgo-generate` / `--pgo-use`） | LLVM 按真实负载优化热点 | **实测合计 CPU −9.7%**（http −30%、regex −17%、json −13%、jit −5%、fileio −2.9%），全部 phase 不回退；**训练在 `qemu -cpu core2duo` 下跑**，否则目标 CPU 的标量 fallback 会被当成冷代码（见「PGO」与「实测：PGO」）。代价是两轮构建。需要 `ci/pgo-flush.c`（bun 用 `quick_exit` 退出） |
 | 12 | **可复现基准**（`ci/bench.mjs`、`ci/bench-ab.mjs`） | 之前的性能数字是手敲的，别人无法复现，也无法判断改动有没有用 | 固定负载 + 交叉 A/B + **CPU 时间**（墙钟在负载 5–6 的 2 核桌面机上能自己骗自己 ±13%） |
 
-关于**体积**：当前产物约 141 MB（`.text` 约 117.6 MB）。有一个**流传下来的错误说法**要纠正：
+关于**体积**：非 PGO 产物约 141 MB（`.text` 约 117.6 MB）；PGO 产物（qemu 训练）约 155 MB，
+多出来的部分是目标 CPU 真正执行的 fallback 路径从「冷代码按体积优化」变成「热代码按速度优化」
+（自动向量化/展开）的结果，换来的是下面实测的 −9.7% CPU。有一个**流传下来的错误说法**要纠正：
 早期文档写「产物 `not stripped`，`.symtab`+`.strtab` 只有 56 KB，strip 省不了多少」——
 那 56 KB 其实只是 `.dynsym`（1263 个动态符号）。bun 的构建本来就是链接 `bun-profile`
 再 strip 一份成 `bun`（`scripts/build/bun.ts`），所以产物已经是 strip 过的，
@@ -148,20 +150,20 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 |------|------|------|
 | `march` | `x86-64` | `x86-64` = 只有 SSE2，实测**比 `core2` 快**；`core2` = 额外启用 SSSE3（实测更慢） |
 | `bun_ref` | 空 = 钉住的快版本 `53b49df8318150f1acc5bbdbe88488d151d937f0` | **钉住 bun 的 commit / tag / 分支，短 SHA 也行（会自动展开）。这是目前最大的性能杠杆**，见下节实测。想跟随上游就显式填 `main` |
-| `pgo` | `off` | `on` = **两轮构建**（插桩 → 跑训练 → 按 profile 重建）。实测合计 CPU **−9.5%**（http −29%、regex −17%、json −14%），代价是构建时间翻倍（55 → 100 分钟）。**要最快的产物就开它**，见「实测：PGO」 |
+| `pgo` | `off` | `on` = **两轮构建**（插桩 → 在 `qemu -cpu core2duo` 下跑训练 → 按 profile 重建）。实测合计 CPU **−9.7%**（http −30%、regex −17%、json −13%、fileio −2.9%），代价是构建时间翻倍（55 → 100 分钟）。**要最快的产物就开它**，见「实测：PGO」 |
 | `lto` | `off` | `on` = ThinLTO。实测构建 55 → 62 分钟（远没撞 350 分钟上限），但**性能是噪声级差异（−2.2% CPU）**、体积 +2.3%，所以默认关掉；见「实测：ThinLTO」 |
 | `jobs` | 空 = `nproc` | 并行编译数；内存吃紧时调到 2 |
 | `use_cache` | `true` | 复用 ccache / WebKit / bootstrap-bun 缓存 |
 
 ### PGO：按真实负载优化
 
-`pgo=on` 时流水线做三轮：
+`pgo=on` 时流水线做三步：
 
 1. **插桩构建**：`--pgo-generate=/work/pgo`，clang 侧是 `-fprofile-generate`，rustc 侧是 `-Cprofile-generate`，
    所以 bun、JSC 和 Rust 那一半都会被插桩。
-2. **训练**：用插桩二进制跑 `ci/pgo-train.mjs`。这个脚本刻意覆盖网关的真实负载——
-   JSON 编解码、UTF-8 与正则、SHA-256/base64、JIT 密集的数值循环、文件 IO、一次本地 HTTP 往返。
-   跑完会留下 `.profraw`，用 `llvm-profdata merge` 合成 `merged.profdata`。
+2. **训练**：用插桩二进制在 **`qemu -cpu core2duo`** 下跑 `ci/pgo-train.mjs`（和运行时门禁同一个 CPU 模型）。
+   这个脚本刻意覆盖网关的真实负载——JSON 编解码、UTF-8 与正则、SHA-256/base64、JIT 密集的数值循环、
+   文件 IO、一次本地 HTTP 往返。跑完会留下 `.profraw`，用 `llvm-profdata merge` 合成 `merged.profdata`。
 3. **重建**：`--pgo-use=/work/pgo/merged.profdata`，编译器据此调整分支布局、内联与热路径。
 
 **代价与注意：**
@@ -172,7 +174,30 @@ ssse3          # ← 只有 SSSE3，没有 sse4_1、没有 sse4_2、没有 popcn
 - 产物名会变成 `bun-<march>-pgo-baseline`（带 LTO 时是 `bun-<march>-lto-pgo-baseline`），方便区分。
 - **这就是推荐产物**：`pgo=on` + `lto=off` + 钉住 `bun_ref`。实测数字见「实测：PGO」。
 - PGO 不改变指令集要求，仍然受 `march` 约束，`qemu -cpu core2duo` 门禁照跑。
-- 训练跑 3 轮（`PGO_ROUNDS` 可调），只是让计数不那么抖，几乎不花时间。
+- 训练跑 3 轮（`PGO_ROUNDS` 可调），只是让计数不那么抖。在 qemu 下每轮 guest 时间约 1.1 s
+  （CI 墙钟约 2 s），相对于两轮完整编译可以忽略。
+
+#### 为什么训练必须跑在目标 CPU 模型下
+
+GitHub runner 是带 SSE4.2/AVX2 的现代 CPU，而目标机 Celeron E3200 只有 SSSE3。
+bun 里的 simdutf 会按 CPUID 在运行时选实现：runner 上训练选中的是 AVX2 内核，
+E3200 上真正执行的是 `simdutf::fallback::implementation`（标量实现）。
+
+`-fprofile-use` 会把 profile 里计数为 0 的函数当作冷代码、按体积优化：循环不再自动向量化，
+并被挪进 `.text.unlikely`。于是 run 51789893073 的 PGO 产物里，
+`fallback::utf8_length_from_utf16le` 从普通 `-O3` 的 SSE2 自动向量化循环退化成了逐 code unit 的
+标量循环（PC 采样：占 `writeFileSync` 用户态时间的 62%），`writeFileSync` / `Buffer.from` /
+`Blob` 的 UTF-16→UTF-8 路径慢 40–67%，`fileio` 相位 +19.9%（首版 +25.7%）。
+`TextEncoder` 走另一个长度内核（`utf8_length_from_utf16le_with_replacement`），没有退化，
+所以当时看起来「只有 fs 慢」——加厚训练脚本里的 file IO 也没用，因为 profile 本身没有问题，
+问题是它把哪个实现练热了。
+
+修复：训练改在 `qemu -cpu core2duo` 下跑。插桩二进制在 qemu 里做的 JS 工作完全一样
+（训练脚本输出 `sink=3520491` 不变），但 simdutf 的分发会落到 fallback，
+profile 就会覆盖目标 CPU 真正执行的标量内核。构建脚本还会断言合并后的稀疏 profile 里存在
+`_ZNK7simdutf8fallback14implementation24utf8_length_from_utf16leEPKDsm`
+（稀疏 profile 只保留计数非 0 的函数；在 AVX2 runner 上训练时它必然缺席），没有就直接失败。
+同一份 profile 里还包含 `utf8_length_from_utf16le_with_replacement`，两个内核都按热代码优化。
 
 #### 一个必须知道的坑：bun 用 `quick_exit()` 退出，`atexit` 永远不跑
 
@@ -235,40 +260,58 @@ agent 自己）污染，min 不会。一个 phase 的 median 与 min 相差很�
 
 ### 实测：PGO（同一提交、同一 `-march`、同一 WebKit，只有 PGO 开关不同）
 
-run [50579563903](https://github.com/lopinnn56/bun-baseline-build/actions/runs/50579563903)：
-bun `53b49df83`、`-march=x86-64`、`lto=off`、`pgo=on`，构建 100 分钟（两轮编译）。
-训练产出 3 份 `.profraw`（共 167.5 MB），合并成 4.6 MB `merged.profdata`，
-其中 **12,948 个函数**带计数、单函数最大计数 316 万。第二轮二进制里
-`__llvm_prf_*` 段全部消失、`.text.hot` 出现 —— profile 确实被用上了。
+三次 PGO 构建都钉住 bun `53b49df83`、`-march=x86-64`、`lto=off`，只有训练方式不同。
+本机 Celeron E3200、`taskset -c 0`、`ci/bench-ab.mjs --runs=8 --rounds=16`（每 phase 128 个样本，CPU 时间）：
 
-本机 Celeron E3200、`taskset -c 0`、`ci/bench-ab.mjs --runs=8 --rounds=16`（每 phase 128 个样本）：
+| 状态 | run | 训练方式 | 合计 CPU（vs 非 PGO） | fileio（vs 非 PGO） |
+|---|---|---|---|---|
+| 补训练前（首版 PGO） | [50579563903](https://github.com/lopinnn56/bun-baseline-build/actions/runs/50579563903) | runner CPU，fileio 训练很薄 | 284 → 257 ms（**−9.5%**） | 22.5 → 28.3 ms（**+25.7%**） |
+| 补训练后（加厚 fileio 训练） | [51789893073](https://github.com/lopinnn56/bun-baseline-build/actions/runs/51789893073) | runner CPU，加厚 fileio 训练 | 275 → 255 ms（**−7.1%**） | 23.1 → 27.6 ms（**+19.9%**） |
+| 修好后（训练改到 qemu） | [51811267651](https://github.com/lopinnn56/bun-baseline-build/actions/runs/51811267651) | `qemu -cpu core2duo` | 272 → 246 ms（**−9.7%**） | 23.1 → 22.4 ms（**−2.9%**） |
 
-| phase | 基线 CPU | PGO CPU | 变化 |
+中间那一版说明了为什么「加厚 fileio 训练」没用：fileio 的回归不是训练量不够，
+而是训练跑在 AVX2 runner 上，目标 CPU 的 fallback 内核被当成冷代码（见上节）。
+第三版把训练改到 `qemu -cpu core2duo` 后，fileio 从 +19.9% 变成 −2.9%。
+
+run 51811267651：训练产出 3 份 `.profraw`（共 167.5 MB），合并成 3.7 MB `merged.profdata`，
+其中 **11,170 个函数**带计数；稀疏 profile 里包含
+`simdutf::fallback::implementation::utf8_length_from_utf16le` 与 `..._with_replacement`
+（构建脚本的硬门禁）。第二轮二进制里 `__llvm_prf_*` 段全部消失、`.text.hot` 出现，
+运行时门禁（`qemu -cpu core2duo`）与全量 ISA 审计（26 个 cluster、97,744 条 fatal、3 个小簇，
+四条界内）全部 PASS。
+
+同一轮 `--runs=8 --rounds=16` 的分相位结果（run 51811267651）：
+
+| phase | 基线 CPU | 新 PGO CPU | 变化 |
 |---|---|---|---|
-| http | 26.9 ms | 19.1 ms | **−29.2%** |
-| regex | 11.0 | 9.11 | **−17.3%** |
-| jit | 121 | 99.9 | **−17.5%** |
-| json | 23.0 | 19.8 | **−13.9%** |
-| base64 | 9.33 | 8.25 | **−11.6%** |
-| hash | 24.0 | 22.0 | −8.4% |
-| sort | 17.7 | 17.1 | −3.2% |
-| sha256 | 15.4 | 14.9 | −3.1% |
-| utf8 | 15.8 | 16.1 | +1.6%（噪声内） |
-| fileio | 22.5 | 28.3 | **+25.7%（变慢）** |
-| **合计（不含启动）** | **284 ms** | **257 ms** | **−9.5%** |
+| http | 25.1 ms | 17.5 ms | **−30.0%** |
+| regex | 10.8 | 9.02 | **−16.6%** |
+| json | 22.2 | 19.3 | **−13.1%** |
+| hash | 23.1 | 21.6 | −6.4% |
+| jit | 103 | 97.9 | −5.1% |
+| base64 | 8.77 | 8.40 | −4.2% |
+| fileio | 23.1 | 22.4 | −2.9% |
+| sort | 17.3 | 17.1 | −1.1% |
+| sha256 | 14.9 | 14.7 | −1.0% |
+| utf8 | 15.3 | 15.2 | −0.4% |
+| **合计（不含启动）** | **272 ms** | **246 ms** | **−9.7%** |
 
-墙钟同向：608 ms → 478 ms（−21.4%，但墙钟在这台机器上会自己抖 ±13%，只看方向）。
+墙钟同向：707 ms → 663 ms（−6.1%，墙钟在这台机器上会自己抖 ±13%，只看方向）。
+另一轮 `--runs=5 --rounds=12`（60 样本）测得合计 CPU **−12.5%**、fileio **−3.9%**，
+所有 phase 都是持平或变快，方向一致。
 
 **结论：**
 
-1. **默认推荐 `pgo=on` + `lto=off` + 钉住 `bun_ref`**。合计 CPU −9.5%，
-   网关最吃重的 `http` / `json` / `regex` / `base64` 全部两位数变快。
-2. `fileio` 变慢 26%，两次独立测量一致，不是噪声。训练脚本里的文件 IO 太轻，
-   profile 没把它当热路径；如果用途偏文件密集，先加厚 `ci/pgo-train.mjs` 的 IO 段再训。
+1. **默认推荐 `pgo=on` + `lto=off` + 钉住 `bun_ref`**。合计 CPU −9.7%，
+   `http` / `json` / `regex` 两位数变快，`fileio` 不再回退，所有 phase 持平或更快。
+2. **PGO 训练必须跑在目标 CPU 模型下**（`qemu -cpu core2duo`），不能跑在 AVX2 runner 上：
+   否则运行期按 CPUID 分发的标量 fallback 会变成「冷代码按体积优化」，反而比非 PGO 慢。
+   构建脚本会用稀疏 profile 里是否存在 fallback 内核来硬性把关。
 3. PGO 与 LTO 不叠加：`pgo=on lto=on` 相对 `pgo=on lto=off` 是 **+0.6% CPU**（噪声内），
-   所以别为了 LTO 多花 7 分钟构建和 2.3% 体积（见上一节）。
-4. 训练成本很低：插桩二进制跑 3 轮各 ~50 ms，真正的代价是第二轮完整编译。
-5. PGO 不改变指令集要求：产物照样过全量 ISA 审计和 `qemu -cpu core2duo` 门禁。
+   所以别为了 LTO 多花 7 分钟构建和 2.3% 体积（见下一节）。
+4. 训练成本很低：qemu 下插桩二进制跑 3 轮、每轮 guest 时间约 1.1 s，真正的代价是第二轮完整编译。
+5. PGO 不改变指令集要求：产物照样过全量 ISA 审计（26 clusters / 97,744 fatal / 3 small clusters）
+   和 `qemu -cpu core2duo` 门禁。
 
 ### 实测：ThinLTO（同一提交、同一 `-march`，只有 lto 不同）
 
@@ -509,6 +552,14 @@ exec "$HOME/.local/share/magpie-native/bun" "$@"
   修复是 `ci/pgo-flush.c`：`LD_PRELOAD` 拦截 `quick_exit`/`_exit`，先把
   `__llvm_profile_write_file()` 调一遍（符号在 `.symtab` 里，`dlsym` 找不到）。
   现在训练步骤强制带上它，并在合并前检查文件数；数量为 0 会直接带诊断信息失败。
+
+- **PGO 产物在目标机上 `fileio` 反而变慢（+20~26%），加厚 file IO 训练也没用**
+  训练跑在带 SSE4.2/AVX2 的 GitHub runner 上，simdutf 按 CPUID 选中 AVX2 内核；
+  目标 Core 2 真正执行的 `simdutf::fallback::implementation` 计数为 0，
+  被 `-fprofile-use` 当成冷代码按体积优化（`utf8_length_from_utf16le` 的 SSE2 自动向量化循环消失）。
+  修复：训练改在 `qemu -cpu core2duo` 下跑（与运行时门禁同一模型），并在合并 profile 后
+  断言其中包含 `simdutf::fallback::implementation::utf8_length_from_utf16le`。
+  详见「PGO：按真实负载优化」与「实测：PGO」。
 
 - **内存不足 / 超时**
   调低 `jobs`，或保持 `lto=off`，或改用 larger runner / self-hosted。
